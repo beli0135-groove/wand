@@ -7,6 +7,7 @@ use evdev::{
     AbsoluteAxisCode, AttributeSet, EventType, InputEvent, RelativeAxisCode, UinputAbsSetup,
 };
 
+use crate::clipboard::StagedClipboard;
 use crate::error::DesktopError;
 use crate::keys::tracked_keys;
 use crate::layout::LayoutMap;
@@ -101,25 +102,31 @@ impl DesktopInput for UinputDesktop {
 
     async fn type_text(&mut self, text: &str, delay: Duration) -> Result<(), DesktopError> {
         for ch in text.chars() {
-            let (code, shift) = self.layout.lookup(ch)?;
-            let mut events = Vec::new();
-            if shift {
-                events.push(InputEvent::new(
-                    EventType::KEY.0,
-                    KeyCode::KEY_LEFTSHIFT.0,
-                    1,
-                ));
+            if let Some((code, shift)) = self.layout.key_for(ch) {
+                let mut events = Vec::new();
+                if shift {
+                    events.push(InputEvent::new(
+                        EventType::KEY.0,
+                        KeyCode::KEY_LEFTSHIFT.0,
+                        1,
+                    ));
+                }
+                events.push(InputEvent::new(EventType::KEY.0, code.0, 1));
+                events.push(InputEvent::new(EventType::KEY.0, code.0, 0));
+                if shift {
+                    events.push(InputEvent::new(
+                        EventType::KEY.0,
+                        KeyCode::KEY_LEFTSHIFT.0,
+                        0,
+                    ));
+                }
+                emit(&mut self.device, &events)?;
+            } else {
+                let staged = StagedClipboard::stage(ch)?;
+                self.hotkey(&[KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V])
+                    .await?;
+                staged.restore()?;
             }
-            events.push(InputEvent::new(EventType::KEY.0, code.0, 1));
-            events.push(InputEvent::new(EventType::KEY.0, code.0, 0));
-            if shift {
-                events.push(InputEvent::new(
-                    EventType::KEY.0,
-                    KeyCode::KEY_LEFTSHIFT.0,
-                    0,
-                ));
-            }
-            emit(&mut self.device, &events)?;
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -144,6 +151,42 @@ impl DesktopInput for UinputDesktop {
         }
         for key in keys.iter().rev() {
             events.push(InputEvent::new(EventType::KEY.0, key.0, 0));
+        }
+        emit(&mut self.device, &events)
+    }
+
+    async fn press(&mut self, button: Button) -> Result<(), DesktopError> {
+        emit(
+            &mut self.device,
+            &[InputEvent::new(EventType::KEY.0, button_code(button), 1)],
+        )
+    }
+
+    async fn release(&mut self, button: Button) -> Result<(), DesktopError> {
+        emit(
+            &mut self.device,
+            &[InputEvent::new(EventType::KEY.0, button_code(button), 0)],
+        )
+    }
+
+    async fn scroll(&mut self, dy: i32, dx: i32) -> Result<(), DesktopError> {
+        let mut events = Vec::new();
+        if dy != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_WHEEL.0,
+                -dy,
+            ));
+        }
+        if dx != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_HWHEEL.0,
+                dx,
+            ));
+        }
+        if events.is_empty() {
+            return Ok(());
         }
         emit(&mut self.device, &events)
     }

@@ -10,6 +10,14 @@ use crate::shape::{self, RawLine};
 type Err<'src> = extra::Err<Rich<'src, char>>;
 
 pub fn parse(source: &str) -> Result<Script, Vec<SyntaxError>> {
+    let parser = line_parser();
+    parse_with(source, &parser)
+}
+
+fn parse_with<'src, P>(source: &'src str, parser: &P) -> Result<Script, Vec<SyntaxError>>
+where
+    P: Parser<'src, &'src str, RawLine, Err<'src>>,
+{
     let mut lines = Vec::new();
     let mut errors = Vec::new();
     let mut leading = Vec::new();
@@ -23,7 +31,7 @@ pub fn parse(source: &str) -> Result<Script, Vec<SyntaxError>> {
             continue;
         }
         let (code, trailing) = split_comment(body);
-        match line_parser().parse(code).into_result() {
+        match parser.parse(code).into_result() {
             Ok(raw) => match shape::lower_line(shape::shift_raw(raw, offset)) {
                 Ok(parsed) => lines.push(AnnotatedLine {
                     line: parsed,
@@ -86,26 +94,30 @@ fn syntax_error(err: &Rich<'_, char>, offset: usize) -> SyntaxError {
 }
 
 fn line_parser<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
+    let expression = expr();
     let ws = one_of(" \t").repeated().ignored();
     let comment = just('#')
         .then(none_of('\n').repeated())
         .ignored()
         .padded_by(ws);
 
-    choice((assign(), command()))
+    choice((assign(expression.clone()), command(expression)))
         .padded_by(ws)
         .then_ignore(comment.or_not())
         .then_ignore(end())
 }
 
-fn assign<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
+fn assign<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>>,
+{
     let ws = one_of(" \t").repeated().ignored();
     just('$')
         .ignore_then(text::ascii::ident())
         .then_ignore(ws)
         .then_ignore(just('='))
         .then_ignore(ws)
-        .then(expr())
+        .then(expression)
         .map_with(|(name, value): (&str, Expr), extra| RawLine::Assign {
             span: span_range(extra),
             name: name.to_owned(),
@@ -113,10 +125,17 @@ fn assign<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
         })
 }
 
-fn command<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
+fn command<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
     let ws = one_of(" \t").repeated().at_least(1).ignored();
     path()
-        .then(ws.ignore_then(item()).repeated().collect::<Vec<_>>())
+        .then(
+            ws.ignore_then(item(expression))
+                .repeated()
+                .collect::<Vec<_>>(),
+        )
         .map_with(|(path, items), extra| RawLine::Command {
             span: span_range(extra),
             path,
@@ -133,11 +152,14 @@ fn path<'src>() -> impl Parser<'src, &'src str, String, Err<'src>> {
         })
 }
 
-fn item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
+fn item<'src, E>(expression: E) -> impl Parser<'src, &'src str, shape::Item, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
     choice((
-        option_item(),
+        option_item(expression.clone()),
         duration_item(),
-        expr_item(),
+        expr_item(expression),
         combo_item(),
         word_item(),
     ))
@@ -150,10 +172,13 @@ fn duration_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>>
     })
 }
 
-fn option_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
+fn option_item<'src, E>(expression: E) -> impl Parser<'src, &'src str, shape::Item, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>>,
+{
     text::ascii::ident()
         .then_ignore(just('='))
-        .then(opt_value())
+        .then(opt_value(expression))
         .map_with(|(name, value): (&str, shape::OptVal), extra| shape::Item {
             span: span_range(extra),
             kind: shape::ItemKind::Opt {
@@ -163,16 +188,22 @@ fn option_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
         })
 }
 
-fn opt_value<'src>() -> impl Parser<'src, &'src str, shape::OptVal, Err<'src>> {
+fn opt_value<'src, E>(expression: E) -> impl Parser<'src, &'src str, shape::OptVal, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>>,
+{
     choice((
         duration().map(shape::OptVal::Dur),
-        expr().map(shape::OptVal::Expr),
+        expression.map(shape::OptVal::Expr),
         text::ascii::ident().map(|word: &str| shape::OptVal::Word(word.to_owned())),
     ))
 }
 
-fn expr_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
-    expr().map_with(|value, extra| shape::Item {
+fn expr_item<'src, E>(expression: E) -> impl Parser<'src, &'src str, shape::Item, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>>,
+{
+    expression.map_with(|value, extra| shape::Item {
         span: span_range(extra),
         kind: shape::ItemKind::Expr(value),
     })
@@ -604,7 +635,15 @@ web.fill "#p" $who secret
 web.wait_for "#ok" state=hidden
 web.read "h1" attr=id into $title
 web.select "#c" "RSD" by=label
+web.type "#q" "hi"
+web.press enter
+web.screenshot "shot.png"
+web.eval "1+1" into $n
+web.move "#q" human offset="1,2"
+web.bring_to_front
 mouse.move 1 2 rel dur=10ms
+mouse.drag 1 2 3 4 human
+mouse.scroll 2 1
 mouse.click
 mouse.double_click 3 4
 mouse.right_click
@@ -614,7 +653,7 @@ kb.hotkey ctrl+shift+t
 web.close
 "##;
         let script = parse(source).unwrap();
-        assert_eq!(script.stmts.len(), 22);
+        assert_eq!(script.stmts.len(), 30);
     }
 
     #[test]
@@ -626,8 +665,16 @@ web.close
             ("repeat while true\n", "unclosed repeat"),
             ("save.text \"a\"\n", "missing"),
             ("win.find \"a\"\n", "into"),
-            ("mouse.drag 1 2 3 4\n", "not available"),
-            ("web.click \"#ok\" human\n", "human mouse"),
+            ("mouse.drag 1 2\n", "both corners"),
+            ("mouse.scroll\n", "distance"),
+            ("web.type\n", "missing selector"),
+            ("web.type \"#a\"\n", "missing text"),
+            ("web.press\n", "missing key"),
+            ("web.screenshot\n", "missing path"),
+            ("web.eval\n", "missing javascript"),
+            ("web.move \"#a\" offset=nope\n", "offset"),
+            ("win.guard \"Notes\" mode=nope\n", "mode"),
+            ("web.click \"#ok\" human\n", "unexpected flag"),
             ("web.click \"#ok\" button=other\n", "button"),
             ("mouse.click 1\n", "both x and y"),
             ("exit \"no\"\n", "integer"),

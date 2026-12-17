@@ -25,6 +25,16 @@ pub enum DesktopCall {
     Hotkey {
         codes: Vec<u16>,
     },
+    Press {
+        button: Button,
+    },
+    Release {
+        button: Button,
+    },
+    Scroll {
+        dy: i32,
+        dx: i32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +81,21 @@ impl DesktopInput for MockDesktop {
         self.calls.push(DesktopCall::Hotkey {
             codes: keys.iter().map(|key| key.code()).collect(),
         });
+        Ok(())
+    }
+
+    async fn press(&mut self, button: Button) -> Result<(), DesktopError> {
+        self.calls.push(DesktopCall::Press { button });
+        Ok(())
+    }
+
+    async fn release(&mut self, button: Button) -> Result<(), DesktopError> {
+        self.calls.push(DesktopCall::Release { button });
+        Ok(())
+    }
+
+    async fn scroll(&mut self, dy: i32, dx: i32) -> Result<(), DesktopError> {
+        self.calls.push(DesktopCall::Scroll { dy, dx });
         Ok(())
     }
 }

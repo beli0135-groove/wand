@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::Span;
 use crate::ast::{
-    Button, CodeExpr, DurationMs, ElementState, Expr, KbType, LoadWait, MouseClick, MouseMove,
-    SelectBy, StmtKind, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect, WebWait,
+    Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, KbType, LoadWait, MouseClick,
+    MouseDrag, MouseMove, MouseScroll, SelectBy, StmtKind, WebClick, WebEval, WebFill, WebGoto,
+    WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
 };
 use crate::error::SyntaxError;
 
@@ -180,6 +181,9 @@ fn shift_item(item: Item, offset: usize) -> Item {
 const DEFAULT_TIMEOUT: DurationMs = DurationMs::from_millis(10_000);
 const DEFAULT_MOVE: DurationMs = DurationMs::from_millis(300);
 const DEFAULT_TYPE_DELAY: DurationMs = DurationMs::from_millis(12);
+const DEFAULT_WEB_TYPE: DurationMs = DurationMs::from_millis(50);
+const DEFAULT_DRAG: DurationMs = DurationMs::from_millis(500);
+const DEFAULT_GUARD: DurationMs = DurationMs::from_millis(30_000);
 
 pub fn lower_line(line: RawLine) -> Result<Line, SyntaxError> {
     match line {
@@ -195,22 +199,6 @@ pub fn lower_line(line: RawLine) -> Result<Line, SyntaxError> {
 }
 
 fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, SyntaxError> {
-    if matches!(
-        path,
-        "web.move"
-            | "web.type"
-            | "web.press"
-            | "web.screenshot"
-            | "web.eval"
-            | "mouse.drag"
-            | "mouse.scroll"
-    ) {
-        return Err(SyntaxError::new(
-            span,
-            format!("{path} is not available in this version"),
-        ));
-    }
-
     let mut bag = Bag::collect(items)?;
     let kind = match path {
         "if" => return if_cmd(&mut bag, span),
@@ -243,7 +231,18 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         "web.wait_for" => web_wait(&mut bag, span)?,
         "web.read" => web_read(&mut bag, span)?,
         "web.select" => web_select(&mut bag, span)?,
+        "web.type" => web_type(&mut bag, span)?,
+        "web.press" => web_press(&mut bag, span)?,
+        "web.screenshot" => web_screenshot(&mut bag, span)?,
+        "web.eval" => web_eval(&mut bag, span)?,
+        "web.move" => web_move(&mut bag, span)?,
+        "web.bring_to_front" => {
+            bag.empty(span)?;
+            StmtKind::WebBringToFront
+        }
         "mouse.move" => mouse_move(&mut bag, span)?,
+        "mouse.drag" => mouse_drag(&mut bag, span)?,
+        "mouse.scroll" => mouse_scroll(&mut bag, span)?,
         "mouse.click" => mouse_click(&mut bag, span, Button::Left, 1)?,
         "mouse.double_click" => mouse_click(&mut bag, span, Button::Left, 2)?,
         "mouse.right_click" => mouse_click(&mut bag, span, Button::Right, 1)?,
@@ -258,6 +257,9 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         "win.wait" => win_wait(&mut bag, span)?,
         "win.active" => win_active(&mut bag, span)?,
         "win.list" => win_list(&mut bag, span)?,
+        "win.close" => win_close(&mut bag, span)?,
+        "win.minimize" => win_minimize(&mut bag, span)?,
+        "win.guard" => return win_guard(&mut bag, span),
         _ => return Err(SyntaxError::new(span, format!("unknown command {path}"))),
     };
     Ok(LineKind::Stmt(kind))
@@ -396,12 +398,6 @@ impl<'a> Bag<'a> {
 
     fn reject_unknown_flags(&self, allowed: &[&str], span: &Span) -> Result<(), SyntaxError> {
         for (name, flag_span) in &self.flags {
-            if *name == "human" {
-                return Err(SyntaxError::new(
-                    flag_span.clone(),
-                    "human mouse moves are not available in this version",
-                ));
-            }
             if !allowed.contains(name) {
                 return Err(SyntaxError::new(
                     flag_span.clone(),
@@ -693,10 +689,11 @@ fn web_select(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
 }
 
 fn mouse_move(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
-    bag.reject_unknown_flags(&["rel"], &span)?;
+    bag.reject_unknown_flags(&["rel", "human"], &span)?;
     let x = bag.take_expr("x", &span)?.clone();
     let y = bag.take_expr("y", &span)?.clone();
     let relative = bag.flag("rel");
+    let human = bag.flag("human");
     let dur = match bag.opt("dur") {
         None => DEFAULT_MOVE,
         Some((OptVal::Dur(dur), _)) => *dur,
@@ -710,8 +707,210 @@ fn mouse_move(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
         x,
         y,
         relative,
+        human,
         dur,
     }))
+}
+
+fn mouse_drag(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["human"], &span)?;
+    let x1 = bag.take_expr("x1", &span)?.clone();
+    let y1 = bag.take_expr("y1", &span)?.clone();
+    if bag.exprs.len() < 2 {
+        return Err(SyntaxError::new(span, "mouse.drag needs both corners"));
+    }
+    let x2 = bag.take_expr("x2", &span)?.clone();
+    let y2 = bag.take_expr("y2", &span)?.clone();
+    let human = bag.flag("human");
+    let dur = match bag.opt("dur") {
+        None => DEFAULT_DRAG,
+        Some((OptVal::Dur(dur), _)) => *dur,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "dur expects a duration"));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::MouseDrag(MouseDrag {
+        x1,
+        y1,
+        x2,
+        y2,
+        dur,
+        human,
+    }))
+}
+
+fn mouse_scroll(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    if bag.exprs.is_empty() {
+        return Err(SyntaxError::new(span, "mouse.scroll needs a distance"));
+    }
+    let dy = bag.take_expr("dy", &span)?.clone();
+    let dx = if bag.exprs.is_empty() {
+        None
+    } else {
+        Some(bag.take_expr("dx", &span)?.clone())
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::MouseScroll(MouseScroll { dy, dx }))
+}
+
+fn web_type(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let text = bag.take_expr("text", &span)?.clone();
+    let delay = match bag.opt("delay") {
+        None => DEFAULT_WEB_TYPE,
+        Some((OptVal::Dur(dur), _)) => *dur,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "delay expects a duration"));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebType(WebType {
+        selector,
+        text,
+        delay,
+    }))
+}
+
+fn web_press(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let key = one_key(bag, &span)?;
+    let selector = if bag.exprs.is_empty() {
+        None
+    } else {
+        Some(bag.take_expr("selector", &span)?.clone())
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebPress(WebPress { key, selector }))
+}
+
+fn web_screenshot(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let path = bag.take_expr("path", &span)?.clone();
+    let selector = if bag.exprs.is_empty() {
+        None
+    } else {
+        Some(bag.take_expr("selector", &span)?.clone())
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebScreenshot(WebScreenshot { path, selector }))
+}
+
+fn web_eval(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let source = bag.take_expr("javascript", &span)?.clone();
+    let into = bag.into_var.clone();
+    bag.into_var = None;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebEval(WebEval { source, into }))
+}
+
+fn web_move(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["human"], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let human = bag.flag("human");
+    let offset = match bag.opt("offset") {
+        None => None,
+        Some((OptVal::Word(word), opt_span)) => Some(parse_offset(word, opt_span)?),
+        Some((OptVal::Expr(Expr::String { parts, span }), _)) => Some(parse_offset(
+            &plain_string(parts, span.clone())?,
+            span.clone(),
+        )?),
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "offset expects x,y"));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebMove(WebMove {
+        selector,
+        human,
+        offset,
+    }))
+}
+
+fn parse_offset(word: &str, span: Span) -> Result<(Expr, Expr), SyntaxError> {
+    let Some((left, right)) = word.split_once(',') else {
+        return Err(SyntaxError::new(span, "offset expects x,y"));
+    };
+    let x: i64 = left
+        .trim()
+        .parse()
+        .map_err(|_| SyntaxError::new(span.clone(), "offset expects x,y"))?;
+    let y: i64 = right
+        .trim()
+        .parse()
+        .map_err(|_| SyntaxError::new(span.clone(), "offset expects x,y"))?;
+    Ok((
+        Expr::Int {
+            span: span.clone(),
+            value: x,
+        },
+        Expr::Int { span, value: y },
+    ))
+}
+
+fn win_close(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let target = bag.take_expr("window", &span)?.clone();
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinClose { target })
+}
+
+fn win_minimize(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let target = bag.take_expr("window", &span)?.clone();
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinMinimize { target })
+}
+
+fn win_guard(bag: &mut Bag<'_>, span: Span) -> Result<LineKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    if bag.words.first().is_some_and(|(word, _)| *word == "off") {
+        bag.words.remove(0);
+        bag.reject_unknown_opts()?;
+        bag.finish(&span)?;
+        return Ok(LineKind::Stmt(StmtKind::WinGuardOff));
+    }
+    let target = bag.take_expr("window", &span)?.clone();
+    let mode = match bag.opt("mode") {
+        None => GuardMode::Refocus,
+        Some((OptVal::Word(word), opt_span)) => match word.as_str() {
+            "refocus" => GuardMode::Refocus,
+            "pause" => GuardMode::Pause,
+            "fail" => GuardMode::Fail,
+            _ => {
+                return Err(SyntaxError::new(
+                    opt_span,
+                    "mode expects refocus, pause, or fail",
+                ));
+            }
+        },
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(
+                opt_span,
+                "mode expects refocus, pause, or fail",
+            ));
+        }
+    };
+    let timeout = named_timeout(bag, "timeout", DEFAULT_GUARD)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(LineKind::Stmt(StmtKind::WinGuard(WinGuard {
+        target,
+        mode,
+        timeout,
+    })))
 }
 
 fn mouse_click(

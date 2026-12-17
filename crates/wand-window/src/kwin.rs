@@ -279,6 +279,45 @@ callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
         let listed = self.snapshot().await?;
         Ok(listed.windows.into_iter().map(Self::info_from).collect())
     }
+
+    async fn close(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let script = r#"
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === HANDLE) {
+    w.closeWindow();
+    break;
+  }
+}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#;
+        self.run_script(script, Some(&handle)).await?;
+        Ok(())
+    }
+
+    async fn minimize(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let script = r#"
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === HANDLE) {
+    w.minimized = true;
+    break;
+  }
+}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#;
+        self.run_script(script, Some(&handle)).await?;
+        Ok(())
+    }
+}
+
+impl KwinWindow {
+    async fn handle_of(&mut self, target: &WindowTarget) -> Result<String, WindowError> {
+        match target {
+            WindowTarget::Handle(handle) => Ok(handle.clone()),
+            WindowTarget::Title(title) => Ok(self.find(title, None, None).await?.handle),
+        }
+    }
 }
 
 #[cfg(test)]

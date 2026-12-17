@@ -33,7 +33,15 @@ impl CdpBrowser {
             .ok_or_else(|| BrowserError::new("browser is not open"))
     }
 
-    async fn eval(&self, expression: String) -> Result<serde_json::Value, BrowserError> {
+    fn page_open(&self) -> Result<(), BrowserError> {
+        if self.page.is_some() {
+            Ok(())
+        } else {
+            Err(BrowserError::new("no page is open"))
+        }
+    }
+
+    async fn eval_json(&self, expression: String) -> Result<serde_json::Value, BrowserError> {
         let params = EvaluateParams::builder()
             .expression(expression)
             .await_promise(true)
@@ -97,7 +105,7 @@ impl BrowserTrait for CdpBrowser {
         self.page()?.goto(url).await.map_err(cdp_err)?;
         if matches!(wait, LoadWait::Idle) {
             let _ = self
-                .eval(
+                .eval_json(
                     "(function(){return new Promise(function(resolve){requestIdleCallback(function(){resolve(true);},{timeout:1500});});})()"
                         .to_owned(),
                 )
@@ -118,7 +126,7 @@ impl BrowserTrait for CdpBrowser {
         let quoted =
             serde_json::to_string(selector).map_err(|err| BrowserError::new(err.to_string()))?;
         let _ = self
-            .eval(format!(
+            .eval_json(format!(
                 "(function(){{const el=document.querySelector({quoted}); if(el) el.scrollIntoView({{block:'center',inline:'center'}}); return true;}})()"
             ))
             .await?;
@@ -157,7 +165,7 @@ impl BrowserTrait for CdpBrowser {
             .await?;
         let payload = serde_json::json!({ "sel": selector, "text": text });
         let ok = self
-            .eval(format!(
+            .eval_json(format!(
                 "(function(){{const p={payload}; const el=document.querySelector(p.sel); if(!el) return false; el.focus(); el.value=p.text; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return true;}})()"
             ))
             .await?;
@@ -197,7 +205,7 @@ impl BrowserTrait for CdpBrowser {
             .await?;
         let payload = serde_json::json!({ "sel": selector, "attr": attr });
         let value = self
-            .eval(format!(
+            .eval_json(format!(
                 "(function(){{const p={payload}; const el=document.querySelector(p.sel); if(!el) return null; if(p.attr) return el.getAttribute(p.attr); return el.innerText;}})()"
             ))
             .await?;
@@ -223,7 +231,7 @@ impl BrowserTrait for CdpBrowser {
         };
         let payload = serde_json::json!({ "sel": selector, "value": value, "by": by });
         let ok = self
-            .eval(format!(
+            .eval_json(format!(
                 "(function(){{const p={payload}; const el=document.querySelector(p.sel); if(!el||!el.options) return false; let found=false; for (const opt of el.options) {{ const hit=p.by==='label'?opt.label===p.value:opt.value===p.value; if(hit){{el.value=opt.value; found=true; break;}} }} if(!found) return false; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return true;}})()"
             ))
             .await?;
@@ -234,6 +242,153 @@ impl BrowserTrait for CdpBrowser {
         }
         Ok(())
     }
+
+    async fn type_text(
+        &mut self,
+        selector: &str,
+        text: &str,
+        delay: Duration,
+    ) -> Result<(), BrowserError> {
+        self.page_open()?;
+        self.wait_for(selector, ElementState::Visible, Duration::from_secs(10))
+            .await?;
+        let payload = serde_json::json!({ "sel": selector });
+        let ok = self
+            .eval_json(format!(
+                "(function(){{const p={payload}; const el=document.querySelector(p.sel); if(!el) return false; el.focus(); return true;}})()"
+            ))
+            .await?;
+        if ok.as_bool() != Some(true) {
+            return Err(BrowserError::new(format!("could not focus {selector}")));
+        }
+        for ch in text.chars() {
+            let payload = serde_json::json!({ "ch": ch.to_string() });
+            self.eval_json(format!(
+                "(function(){{const p={payload}; document.execCommand('insertText', false, p.ch); return true;}})()"
+            ))
+            .await?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn press(&mut self, key: &str, selector: Option<&str>) -> Result<(), BrowserError> {
+        self.page_open()?;
+        if let Some(selector) = selector {
+            self.wait_for(selector, ElementState::Visible, Duration::from_secs(10))
+                .await?;
+            let payload = serde_json::json!({ "sel": selector });
+            self.eval_json(format!(
+                "(function(){{const p={payload}; const el=document.querySelector(p.sel); if(el) el.focus(); return true;}})()"
+            ))
+            .await?;
+        }
+        let payload = serde_json::json!({ "key": key });
+        let ok = self
+            .eval_json(format!(
+                "(function(){{const p={payload}; const parts=p.key.split('+'); const key=parts.pop(); const target=document.activeElement||document.body; const down=name=>target.dispatchEvent(new KeyboardEvent('keydown',{{key:name,bubbles:true}})); const up=name=>target.dispatchEvent(new KeyboardEvent('keyup',{{key:name,bubbles:true}})); for (const name of parts) down(name); down(key); up(key); for (const name of parts.reverse()) up(name); return true;}})()"
+            ))
+            .await?;
+        if ok.as_bool() != Some(true) {
+            return Err(BrowserError::new(format!("could not press {key}")));
+        }
+        Ok(())
+    }
+
+    async fn screenshot(&mut self, path: &str, selector: Option<&str>) -> Result<(), BrowserError> {
+        self.page_open()?;
+        crate::prepare_screenshot(path)?;
+        let params = if let Some(selector) = selector {
+            let quoted = serde_json::to_string(selector)
+                .map_err(|err| BrowserError::new(err.to_string()))?;
+            let value = self
+                .eval_json(format!(
+                    "(function(){{const el=document.querySelector({quoted}); if(!el) return null; const r=el.getBoundingClientRect(); return {{x:r.x,y:r.y,width:r.width,height:r.height}};}})()"
+                ))
+                .await?;
+            let clip = value
+                .as_object()
+                .ok_or_else(|| BrowserError::new(format!("could not screenshot {selector}")))?;
+            let x = clip.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = clip.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let width = clip.get("width").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let height = clip.get("height").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let viewport = chromiumoxide_cdp::cdp::browser_protocol::page::Viewport::builder()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height)
+                .scale(1.0)
+                .build()
+                .map_err(BrowserError::new)?;
+            chromiumoxide::page::ScreenshotParams::builder()
+                .clip(viewport)
+                .build()
+        } else {
+            chromiumoxide::page::ScreenshotParams::builder().build()
+        };
+        let bytes = self.page()?.screenshot(params).await.map_err(cdp_err)?;
+        std::fs::write(path, bytes).map_err(|err| BrowserError::new(err.to_string()))?;
+        Ok(())
+    }
+
+    async fn eval(&mut self, source: &str) -> Result<String, BrowserError> {
+        self.page_open()?;
+        let value = CdpBrowser::eval_json(self, source.to_owned()).await?;
+        match value {
+            serde_json::Value::String(text) => Ok(text),
+            other => Ok(other.to_string()),
+        }
+    }
+
+    async fn move_to(
+        &mut self,
+        selector: &str,
+        human: bool,
+        offset: Option<(i32, i32)>,
+    ) -> Result<(), BrowserError> {
+        self.page_open()?;
+        let quoted =
+            serde_json::to_string(selector).map_err(|err| BrowserError::new(err.to_string()))?;
+        self.eval_json(format!(
+            "(function(){{const el=document.querySelector({quoted}); if(el) el.scrollIntoView({{block:'center',inline:'center'}}); return true;}})()"
+        ))
+        .await?;
+        let element = self.page()?.find_element(selector).await.map_err(cdp_err)?;
+        let point = element.clickable_point().await.map_err(cdp_err)?;
+        let (ox, oy) = offset.unwrap_or((0, 0));
+        let target = (point.x + f64::from(ox), point.y + f64::from(oy));
+        if human {
+            let steps = 8;
+            for step in 1..=steps {
+                let t = f64::from(step) / f64::from(steps);
+                self.page()?
+                    .move_mouse(chromiumoxide::layout::Point {
+                        x: target.0 * t,
+                        y: target.1 * t,
+                    })
+                    .await
+                    .map_err(cdp_err)?;
+            }
+        } else {
+            self.page()?
+                .move_mouse(chromiumoxide::layout::Point {
+                    x: target.0,
+                    y: target.1,
+                })
+                .await
+                .map_err(cdp_err)?;
+        }
+        Ok(())
+    }
+
+    async fn bring_to_front(&mut self) -> Result<(), BrowserError> {
+        self.page_open()?;
+        self.page()?.bring_to_front().await.map_err(cdp_err)?;
+        Ok(())
+    }
 }
 
 impl CdpBrowser {
@@ -241,7 +396,7 @@ impl CdpBrowser {
         let quoted =
             serde_json::to_string(selector).map_err(|err| BrowserError::new(err.to_string()))?;
         let value = self
-            .eval(format!(
+            .eval_json(format!(
                 "(function(){{const el=document.querySelector({quoted}); if(!el) return 'missing'; const style=getComputedStyle(el); const rect=el.getBoundingClientRect(); const shown=style.visibility!=='hidden'&&style.display!=='none'&&rect.width>0&&rect.height>0; if(!shown) return 'hidden'; if(el.disabled) return 'disabled'; return 'visible';}})()"
             ))
             .await?;

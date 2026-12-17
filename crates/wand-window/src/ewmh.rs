@@ -17,6 +17,9 @@ pub struct EwmhWindow {
     net_wm_pid: Atom,
     utf8: Atom,
     wm_class: Atom,
+    net_close: Atom,
+    net_wm_state: Atom,
+    net_wm_state_hidden: Atom,
 }
 
 impl EwmhWindow {
@@ -41,6 +44,9 @@ impl EwmhWindow {
         let net_wm_pid = intern(&conn, b"_NET_WM_PID")?;
         let utf8 = intern(&conn, b"UTF8_STRING")?;
         let wm_class = intern(&conn, b"WM_CLASS")?;
+        let net_close = intern(&conn, b"_NET_CLOSE_WINDOW")?;
+        let net_wm_state = intern(&conn, b"_NET_WM_STATE")?;
+        let net_wm_state_hidden = intern(&conn, b"_NET_WM_STATE_HIDDEN")?;
         Ok(Self {
             conn,
             root,
@@ -50,6 +56,9 @@ impl EwmhWindow {
             net_wm_pid,
             utf8,
             wm_class,
+            net_close,
+            net_wm_state,
+            net_wm_state_hidden,
         })
     }
 
@@ -224,6 +233,52 @@ impl WindowControl for EwmhWindow {
 
     async fn list(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
         self.windows()
+    }
+
+    async fn close(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        self.client_message(window, self.net_close, [0, 0, 0, 0, 0])
+    }
+
+    async fn minimize(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        self.client_message(
+            window,
+            self.net_wm_state,
+            [1, self.net_wm_state_hidden, 0, 0, 0],
+        )
+    }
+}
+
+impl EwmhWindow {
+    async fn x_id(&mut self, target: &WindowTarget) -> Result<u32, WindowError> {
+        let info = match target {
+            WindowTarget::Handle(handle) => self
+                .windows()?
+                .into_iter()
+                .find(|window| window.handle == *handle)
+                .ok_or_else(|| WindowError::new("no window to control"))?,
+            WindowTarget::Title(title) => self.find(title, None, None).await?,
+        };
+        info.handle
+            .parse()
+            .map_err(|_| WindowError::new("window handle is not an X id"))
+    }
+
+    fn client_message(&self, window: u32, atom: Atom, data: [u32; 5]) -> Result<(), WindowError> {
+        let event = ClientMessageEvent::new(32, window, atom, data);
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )
+            .map_err(|err| WindowError::new(err.to_string()))?;
+        self.conn
+            .flush()
+            .map_err(|err| WindowError::new(err.to_string()))?;
+        Ok(())
     }
 }
 

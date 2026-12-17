@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use wand_browser::{Browser, Button as WebButton, ElementState, LoadWait, OpenOptions, SelectBy};
-use wand_desktop::{Button as DeskButton, DesktopInput, parse_chord, parse_key};
-use wand_ir::{CodeExpr, Expr, Op, OpKind, Program};
+use wand_desktop::{
+    Button as DeskButton, DesktopInput, parse_chord, parse_key, sample_curve, sample_line,
+};
+use wand_ir::{CodeExpr, Expr, GuardMode, Op, OpKind, Program};
 use wand_syntax::Button;
 use wand_window::{WindowControl, WindowInfo, WindowTarget};
 
@@ -24,6 +26,12 @@ enum Halt {
     Exit(i32),
 }
 
+struct ActiveGuard {
+    target: Expr,
+    mode: GuardMode,
+    timeout_ms: u64,
+}
+
 pub async fn execute(
     source: &str,
     program: &Program,
@@ -36,6 +44,8 @@ pub async fn execute(
     let mut vars = HashMap::new();
     let mut logs = Vec::new();
     let mut trace = Vec::new();
+    let mut guard = None;
+    let mut pointer = (0, 0);
     let halt = run_ops(
         &program.ops,
         source,
@@ -47,6 +57,8 @@ pub async fn execute(
         &mut vars,
         &mut logs,
         &mut trace,
+        &mut guard,
+        &mut pointer,
     )
     .await?;
     let code = match halt {
@@ -71,6 +83,8 @@ fn run_ops<'a>(
     vars: &'a mut HashMap<String, Value>,
     logs: &'a mut Vec<String>,
     trace: &'a mut Vec<String>,
+    guard: &'a mut Option<ActiveGuard>,
+    pointer: &'a mut (i32, i32),
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Halt>, RuntimeError>> + 'a>> {
     Box::pin(async move {
         for op in ops {
@@ -238,18 +252,149 @@ fn run_ops<'a>(
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                     }
                 }
+                OpKind::WebType(typed) => {
+                    let selector = eval(&typed.selector, vars, env, &op.span, source)?.as_text();
+                    let text = eval(&typed.text, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("web.type {selector}"));
+                    if !dry_run {
+                        browser
+                            .type_text(
+                                &selector,
+                                &text,
+                                Duration::from_millis(typed.delay.as_millis()),
+                            )
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebPress(press) => {
+                    let selector = optional_text(&press.selector, vars, env, &op.span, source)?;
+                    trace.push(format!("web.press {}", press.key));
+                    if !dry_run {
+                        browser
+                            .press(&press.key, selector.as_deref())
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebScreenshot(shot) => {
+                    let path = eval(&shot.path, vars, env, &op.span, source)?.as_text();
+                    let selector = optional_text(&shot.selector, vars, env, &op.span, source)?;
+                    trace.push(format!("web.screenshot {path}"));
+                    if !dry_run {
+                        browser
+                            .screenshot(&path, selector.as_deref())
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebEval(evaled) => {
+                    let source_js = eval(&evaled.source, vars, env, &op.span, source)?.as_text();
+                    trace.push("web.eval".to_owned());
+                    if !dry_run {
+                        let value = browser
+                            .eval(&source_js)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        if let Some(name) = &evaled.into {
+                            vars.insert(name.clone(), Value::Str(value));
+                        }
+                    } else if let Some(name) = &evaled.into {
+                        vars.insert(name.clone(), Value::Str(String::new()));
+                    }
+                }
+                OpKind::WebMove(mv) => {
+                    let selector = eval(&mv.selector, vars, env, &op.span, source)?.as_text();
+                    let offset = match &mv.offset {
+                        Some((x, y)) => Some((
+                            eval_int(x, vars, env, &op.span, source)?,
+                            eval_int(y, vars, env, &op.span, source)?,
+                        )),
+                        None => None,
+                    };
+                    trace.push(format!("web.move {selector}"));
+                    if !dry_run {
+                        browser
+                            .move_to(&selector, mv.human, offset)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebBringToFront => {
+                    trace.push("web.bring_to_front".to_owned());
+                    if !dry_run {
+                        browser
+                            .bring_to_front()
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
                 OpKind::MouseMove(mv) => {
                     let x = eval_int(&mv.x, vars, env, &op.span, source)?;
                     let y = eval_int(&mv.y, vars, env, &op.span, source)?;
                     trace.push(format!("mouse.move {x} {y}"));
                     if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
+                        move_human(
+                            desktop,
+                            pointer,
+                            x,
+                            y,
+                            mv.relative,
+                            mv.human,
+                            Duration::from_millis(mv.dur.as_millis()),
+                        )
+                        .await
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::MouseDrag(drag) => {
+                    let x1 = eval_int(&drag.x1, vars, env, &op.span, source)?;
+                    let y1 = eval_int(&drag.y1, vars, env, &op.span, source)?;
+                    let x2 = eval_int(&drag.x2, vars, env, &op.span, source)?;
+                    let y2 = eval_int(&drag.y2, vars, env, &op.span, source)?;
+                    trace.push(format!("mouse.drag {x1} {y1} {x2} {y2}"));
+                    if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
                         desktop
-                            .move_pointer(
-                                x,
-                                y,
-                                mv.relative,
-                                Duration::from_millis(mv.dur.as_millis()),
-                            )
+                            .move_pointer(x1, y1, false, Duration::ZERO)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        desktop
+                            .press(DeskButton::Left)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        let points = if drag.human {
+                            sample_curve((x1, y1), (x2, y2))
+                        } else {
+                            sample_line((x1, y1), (x2, y2))
+                        };
+                        let step = Duration::from_millis(drag.dur.as_millis())
+                            / u32::try_from(points.len().max(1)).unwrap_or(1);
+                        for (x, y) in points {
+                            desktop
+                                .move_pointer(x, y, false, step)
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        }
+                        desktop
+                            .release(DeskButton::Left)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        *pointer = (x2, y2);
+                    }
+                }
+                OpKind::MouseScroll(scroll) => {
+                    let dy = eval_int(&scroll.dy, vars, env, &op.span, source)?;
+                    let dx = match &scroll.dx {
+                        Some(dx) => eval_int(dx, vars, env, &op.span, source)?,
+                        None => 0,
+                    };
+                    trace.push(format!("mouse.scroll {dy} {dx}"));
+                    if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
+                        desktop
+                            .scroll(dy, dx)
                             .await
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                     }
@@ -257,6 +402,7 @@ fn run_ops<'a>(
                 OpKind::MouseClick(click) => {
                     trace.push("mouse.click".to_owned());
                     if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
                         if let Some((x, y)) = &click.at {
                             desktop
                                 .move_pointer(
@@ -278,6 +424,7 @@ fn run_ops<'a>(
                     let text = eval(&typed.text, vars, env, &op.span, source)?.as_text();
                     trace.push(format!("kb.type {text}"));
                     if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
                         desktop
                             .type_text(&text, Duration::from_millis(typed.delay.as_millis()))
                             .await
@@ -287,6 +434,7 @@ fn run_ops<'a>(
                 OpKind::KbKey { key } => {
                     trace.push(format!("kb.key {key}"));
                     if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
                         let code = parse_key(key)
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                         desktop
@@ -298,6 +446,7 @@ fn run_ops<'a>(
                 OpKind::KbHotkey { combo } => {
                     trace.push(format!("kb.hotkey {combo}"));
                     if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
                         let keys = parse_chord(combo)
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                         desktop
@@ -316,6 +465,7 @@ fn run_ops<'a>(
                     let body = if flag { then_body } else { else_body };
                     if let Some(halt) = run_ops(
                         body, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                        guard, pointer,
                     )
                     .await?
                     {
@@ -337,7 +487,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace,
+                            trace, guard, pointer,
                         )
                         .await?
                         {
@@ -356,7 +506,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace,
+                            trace, guard, pointer,
                         )
                         .await?
                         {
@@ -507,6 +657,40 @@ fn run_ops<'a>(
                         );
                     }
                 }
+                OpKind::WinClose { target } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    trace.push("win.close".to_owned());
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .close(&target)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WinMinimize { target } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    trace.push("win.minimize".to_owned());
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .minimize(&target)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WinGuard(guarded) => {
+                    trace.push("win.guard".to_owned());
+                    *guard = Some(ActiveGuard {
+                        target: guarded.target.clone(),
+                        mode: guarded.mode,
+                        timeout_ms: guarded.timeout.as_millis(),
+                    });
+                }
+                OpKind::WinGuardOff => {
+                    trace.push("win.guard off".to_owned());
+                    *guard = None;
+                }
             }
         }
         Ok(None)
@@ -533,6 +717,89 @@ fn exit_code(
                 format!("unknown variable ${name}"),
             )),
         },
+    }
+}
+
+async fn check_guard(
+    guard: &Option<ActiveGuard>,
+    windows: &mut impl WindowControl,
+    vars: &HashMap<String, Value>,
+    env: &Env,
+    source: &str,
+    span: &wand_syntax::Span,
+) -> Result<(), RuntimeError> {
+    let Some(guard) = guard else {
+        return Ok(());
+    };
+    let value = eval(&guard.target, vars, env, span, source)?;
+    let target = window_target(&value, span)?;
+    let focused = match windows.active().await {
+        Ok(info) => match &target {
+            WindowTarget::Title(title) => info.title.contains(title.as_str()),
+            WindowTarget::Handle(handle) => info.handle == *handle,
+        },
+        Err(_) => false,
+    };
+    if focused {
+        return Ok(());
+    }
+    match guard.mode {
+        GuardMode::Fail => Err(RuntimeError::new(
+            span.clone(),
+            "guarded window is not focused",
+        )),
+        GuardMode::Refocus => windows
+            .activate(&target, Duration::from_millis(guard.timeout_ms))
+            .await
+            .map_err(|err| RuntimeError::new(span.clone(), err.message)),
+        GuardMode::Pause => {
+            let deadline = std::time::Instant::now() + Duration::from_millis(guard.timeout_ms);
+            loop {
+                let focused = match windows.active().await {
+                    Ok(info) => match &target {
+                        WindowTarget::Title(title) => info.title.contains(title.as_str()),
+                        WindowTarget::Handle(handle) => info.handle == *handle,
+                    },
+                    Err(_) => false,
+                };
+                if focused {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(RuntimeError::new(
+                        span.clone(),
+                        "guard timed out waiting for the window to focus",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+async fn move_human(
+    desktop: &mut impl DesktopInput,
+    pointer: &mut (i32, i32),
+    x: i32,
+    y: i32,
+    relative: bool,
+    human: bool,
+    dur: Duration,
+) -> Result<(), wand_desktop::DesktopError> {
+    if human && !relative {
+        let points = sample_curve(*pointer, (x, y));
+        let step = dur / u32::try_from(points.len().max(1)).unwrap_or(1);
+        for (px, py) in points {
+            desktop.move_pointer(px, py, false, step).await?;
+        }
+        *pointer = (x, y);
+        Ok(())
+    } else {
+        desktop.move_pointer(x, y, relative, dur).await?;
+        if !relative {
+            *pointer = (x, y);
+        }
+        Ok(())
     }
 }
 
@@ -979,5 +1246,264 @@ mod tests {
         .unwrap();
         assert!(ran.windows.calls.is_empty());
         assert!(ran.outcome.logs[0].contains("<dry-run>"));
+    }
+
+    #[test]
+    fn new_browser_commands_run_in_order_and_fail_without_a_page() {
+        let (outcome, _, browser) = run(
+            "web.open\nweb.goto \"https://example.test\"\nweb.type \"#q\" \"hi\"\nweb.press enter\nweb.screenshot \"shot.png\"\nweb.eval \"1+1\" into $n\nweb.move \"#q\" human\nweb.bring_to_front\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert!(outcome.trace.iter().any(|line| line.contains("web.type")));
+        let kinds: Vec<_> = browser
+            .calls
+            .iter()
+            .map(|call| match call {
+                wand_browser::BrowserCall::Type { .. } => "type",
+                wand_browser::BrowserCall::Press { .. } => "press",
+                wand_browser::BrowserCall::Screenshot { .. } => "screenshot",
+                wand_browser::BrowserCall::Eval { .. } => "eval",
+                wand_browser::BrowserCall::Move { human: true, .. } => "move",
+                wand_browser::BrowserCall::BringToFront => "front",
+                _ => "",
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["type", "press", "screenshot", "eval", "move", "front"]
+        );
+        for source in [
+            "web.type \"#q\" \"hi\"\n",
+            "web.press enter\n",
+            "web.screenshot \"shot.png\"\n",
+            "web.eval \"1\"\n",
+            "web.move \"#q\"\n",
+            "web.bring_to_front\n",
+        ] {
+            let err = run(source, Env::new(), false).unwrap_err();
+            assert!(err.message.contains("no page is open"), "{source}");
+        }
+        let dir = std::env::temp_dir().join(format!("wand-shot-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let blocked = file.join("shot.png");
+        let err = run(
+            &format!(
+                "web.open\nweb.goto \"https://example.test\"\nweb.screenshot \"{}\"\n",
+                blocked.display()
+            ),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("screenshot directory"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = lower(&parse("web.press notakey\n").unwrap()).unwrap_err();
+        assert!(err.message.contains("unknown key"));
+    }
+
+    #[test]
+    fn drag_scroll_and_human_moves_record_the_pointer() {
+        let (_, desktop, _) = run("mouse.drag 0 0 40 0\n", Env::new(), false).unwrap();
+        assert!(matches!(
+            desktop.calls.first(),
+            Some(wand_desktop::DesktopCall::Move { .. })
+        ));
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Press { .. }))
+        );
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Release { .. }))
+        );
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .filter(|call| matches!(call, wand_desktop::DesktopCall::Move { .. }))
+                .count()
+                > 2
+        );
+        let (_, desktop, _) = run("mouse.scroll 3\nmouse.scroll 3 1\n", Env::new(), false).unwrap();
+        assert!(matches!(
+            desktop.calls.first(),
+            Some(wand_desktop::DesktopCall::Scroll { dy: 3, dx: 0 })
+        ));
+        assert!(matches!(
+            desktop.calls.get(1),
+            Some(wand_desktop::DesktopCall::Scroll { dy: 3, dx: 1 })
+        ));
+        let (_, desktop, _) = run("mouse.move 100 40 human\n", Env::new(), false).unwrap();
+        let moves = desktop
+            .calls
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    wand_desktop::DesktopCall::Move {
+                        relative: false,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(moves > 2);
+        let (_, desktop, _) = run("mouse.move 10 0 rel human\n", Env::new(), false).unwrap();
+        assert_eq!(desktop.calls.len(), 1);
+        assert!(matches!(
+            desktop.calls.first(),
+            Some(wand_desktop::DesktopCall::Move { relative: true, .. })
+        ));
+        let err = lower(&parse("mouse.move \"no\" 1\n").unwrap()).unwrap_err();
+        assert!(err.message.contains("non-integer"));
+    }
+
+    #[test]
+    fn window_guard_refocuses_pointer_actions_and_ignores_the_browser() {
+        let windows = wand_window::MockWindow {
+            windows: vec![wand_window::WindowInfo {
+                title: "Notes".to_owned(),
+                class: "notes".to_owned(),
+                pid: 4,
+                handle: "n1".to_owned(),
+            }],
+            active: Some("other".to_owned()),
+            ..wand_window::MockWindow::default()
+        };
+        let ran = run_all(
+            "win.guard \"Notes\"\nmouse.move 1 1\n",
+            Env::new(),
+            false,
+            "",
+            windows,
+        )
+        .unwrap();
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Activate))
+        );
+        assert_eq!(ran.windows.active.as_deref(), Some("n1"));
+        let ran = run_all(
+            "win.minimize \"Notes\"\nwin.close \"Notes\"\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow {
+                windows: vec![wand_window::WindowInfo {
+                    title: "Notes".to_owned(),
+                    class: "notes".to_owned(),
+                    pid: 4,
+                    handle: "n1".to_owned(),
+                }],
+                ..wand_window::MockWindow::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Close))
+        );
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Minimize))
+        );
+
+        let err = run_all(
+            "win.guard \"Notes\" mode=fail timeout=0ms\nmouse.move 1 1\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow {
+                windows: vec![wand_window::WindowInfo {
+                    title: "Notes".to_owned(),
+                    class: "notes".to_owned(),
+                    pid: 4,
+                    handle: "n1".to_owned(),
+                }],
+                active: Some("other".to_owned()),
+                ..wand_window::MockWindow::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("not focused"));
+
+        let err = run_all(
+            "win.guard \"Notes\" mode=pause timeout=0ms\nmouse.move 1 1\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow {
+                windows: vec![wand_window::WindowInfo {
+                    title: "Notes".to_owned(),
+                    class: "notes".to_owned(),
+                    pid: 4,
+                    handle: "n1".to_owned(),
+                }],
+                active: Some("other".to_owned()),
+                ..wand_window::MockWindow::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("timed out"));
+
+        let ran = run_all(
+            "win.guard \"Notes\"\nwin.guard off\nmouse.move 1 1\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow {
+                windows: vec![wand_window::WindowInfo {
+                    title: "Notes".to_owned(),
+                    class: "notes".to_owned(),
+                    pid: 4,
+                    handle: "n1".to_owned(),
+                }],
+                ..wand_window::MockWindow::default()
+            },
+        )
+        .unwrap();
+        assert!(ran.windows.calls.iter().all(|call| !matches!(
+            call,
+            wand_window::WindowCall::Activate | wand_window::WindowCall::Active
+        )));
+
+        let ran = run_all(
+            "web.open\nweb.goto \"https://example.test\"\nwin.guard \"Notes\" mode=fail\nweb.click \"#ok\"\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow {
+                windows: vec![wand_window::WindowInfo {
+                    title: "Notes".to_owned(),
+                    class: "notes".to_owned(),
+                    pid: 4,
+                    handle: "n1".to_owned(),
+                }],
+                ..wand_window::MockWindow::default()
+            },
+        )
+        .unwrap();
+        assert!(ran.windows.calls.is_empty());
+        assert!(
+            ran.browser
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_browser::BrowserCall::Click { .. }))
+        );
     }
 }

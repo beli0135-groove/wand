@@ -8,8 +8,7 @@ use crate::keys::parse_key;
 
 /// Characters this layout can type, mapped to an evdev code and whether Shift is held.
 ///
-/// Built once per run. Non-ASCII characters are rejected before lookup: clipboard
-/// paste is intentionally not part of this slice.
+/// A character that is not in the map is pasted from the clipboard by the caller.
 #[derive(Debug)]
 pub struct LayoutMap {
     chars: HashMap<char, (KeyCode, bool)>,
@@ -61,16 +60,16 @@ impl LayoutMap {
         Ok(Self { chars })
     }
 
-    pub fn lookup(&self, ch: char) -> Result<(KeyCode, bool), DesktopError> {
-        if !ch.is_ascii() {
-            return Err(DesktopError::new(format!(
-                "cannot type {ch:?} because non-ASCII input is not available in this version"
-            )));
+    #[cfg(test)]
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (char, KeyCode, bool)>) -> Self {
+        let mut chars = HashMap::new();
+        for (ch, code, shift) in pairs {
+            chars.insert(ch, (code, shift));
         }
-        self.chars.get(&ch).copied().ok_or_else(|| {
-            DesktopError::new(format!(
-                "cannot type {ch:?} with the current keyboard layout"
-            ))
-        })
+        Self { chars }
+    }
+
+    pub fn key_for(&self, ch: char) -> Option<(KeyCode, bool)> {
+        self.chars.get(&ch).copied()
     }
 }

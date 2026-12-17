@@ -8,6 +8,7 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::{ConnectionExt, X11_EXTENSION_NAME};
 use x11rb::rust_connection::RustConnection;
 
+use crate::clipboard::StagedClipboard;
 use crate::error::DesktopError;
 use crate::layout::LayoutMap;
 use crate::{Button, DesktopInput, KeyCode};
@@ -89,14 +90,20 @@ impl DesktopInput for XTestDesktop {
 
     async fn type_text(&mut self, text: &str, delay: Duration) -> Result<(), DesktopError> {
         for ch in text.chars() {
-            let (code, shift) = self.layout.lookup(ch)?;
-            if shift {
-                self.tap(KeyCode::KEY_LEFTSHIFT, true)?;
-            }
-            self.tap(code, true)?;
-            self.tap(code, false)?;
-            if shift {
-                self.tap(KeyCode::KEY_LEFTSHIFT, false)?;
+            if let Some((code, shift)) = self.layout.key_for(ch) {
+                if shift {
+                    self.tap(KeyCode::KEY_LEFTSHIFT, true)?;
+                }
+                self.tap(code, true)?;
+                self.tap(code, false)?;
+                if shift {
+                    self.tap(KeyCode::KEY_LEFTSHIFT, false)?;
+                }
+            } else {
+                let staged = StagedClipboard::stage(ch)?;
+                self.hotkey(&[KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V])
+                    .await?;
+                staged.restore()?;
             }
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -118,6 +125,36 @@ impl DesktopInput for XTestDesktop {
             self.tap(*key, false)?;
         }
         Ok(())
+    }
+
+    async fn press(&mut self, button: Button) -> Result<(), DesktopError> {
+        self.fake(BUTTON_PRESS_EVENT, button_detail(button), 0, 0, 0)
+    }
+
+    async fn release(&mut self, button: Button) -> Result<(), DesktopError> {
+        self.fake(BUTTON_RELEASE_EVENT, button_detail(button), 0, 0, 0)
+    }
+
+    async fn scroll(&mut self, dy: i32, dx: i32) -> Result<(), DesktopError> {
+        let vertical = if dy > 0 { 5 } else { 4 };
+        for _ in 0..dy.unsigned_abs() {
+            self.fake(BUTTON_PRESS_EVENT, vertical, 0, 0, 0)?;
+            self.fake(BUTTON_RELEASE_EVENT, vertical, 0, 0, 0)?;
+        }
+        let horizontal = if dx > 0 { 7 } else { 6 };
+        for _ in 0..dx.unsigned_abs() {
+            self.fake(BUTTON_PRESS_EVENT, horizontal, 0, 0, 0)?;
+            self.fake(BUTTON_RELEASE_EVENT, horizontal, 0, 0, 0)?;
+        }
+        Ok(())
+    }
+}
+
+fn button_detail(button: Button) -> u8 {
+    match button {
+        Button::Left => 1,
+        Button::Middle => 2,
+        Button::Right => 3,
     }
 }
 
