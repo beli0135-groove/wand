@@ -1,0 +1,1057 @@
+use std::collections::BTreeMap;
+
+use crate::Span;
+use crate::ast::{
+    Button, CodeExpr, DurationMs, ElementState, Expr, KbType, LoadWait, MouseClick, MouseMove,
+    SelectBy, StmtKind, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect, WebWait,
+};
+use crate::error::SyntaxError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptVal {
+    Dur(DurationMs),
+    Expr(Expr),
+    Word(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    Expr(Expr),
+    Word(String),
+    Dur(DurationMs),
+    Opt { name: String, value: OptVal },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub span: Span,
+    pub kind: ItemKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineKind {
+    Stmt(StmtKind),
+    If(Expr),
+    Else,
+    End,
+    RepeatCount { count: Expr, index: Option<String> },
+    RepeatWhile(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub span: Span,
+    pub kind: LineKind,
+}
+
+pub enum RawLine {
+    Assign {
+        span: Span,
+        name: String,
+        expr: Expr,
+    },
+    Command {
+        span: Span,
+        path: String,
+        items: Vec<Item>,
+    },
+}
+
+pub fn shift_raw(line: RawLine, offset: usize) -> RawLine {
+    match line {
+        RawLine::Assign { span, name, expr } => RawLine::Assign {
+            span: shift_span(span, offset),
+            name,
+            expr: shift_expr(expr, offset),
+        },
+        RawLine::Command { span, path, items } => RawLine::Command {
+            span: shift_span(span, offset),
+            path,
+            items: items
+                .into_iter()
+                .map(|item| shift_item(item, offset))
+                .collect(),
+        },
+    }
+}
+
+fn shift_span(span: Span, offset: usize) -> Span {
+    span.start + offset..span.end + offset
+}
+
+fn shift_expr(expr: Expr, offset: usize) -> Expr {
+    match expr {
+        Expr::String { span, parts } => Expr::String {
+            span: shift_span(span, offset),
+            parts: parts
+                .into_iter()
+                .map(|part| match part {
+                    crate::Part::Lit(text) => crate::Part::Lit(text),
+                    crate::Part::Var { span, name } => crate::Part::Var {
+                        span: shift_span(span, offset),
+                        name,
+                    },
+                    crate::Part::Env { span, name } => crate::Part::Env {
+                        span: shift_span(span, offset),
+                        name,
+                    },
+                    crate::Part::Group(expr) => {
+                        crate::Part::Group(Box::new(shift_expr(*expr, offset)))
+                    }
+                })
+                .collect(),
+        },
+        Expr::Int { span, value } => Expr::Int {
+            span: shift_span(span, offset),
+            value,
+        },
+        Expr::Bool { span, value } => Expr::Bool {
+            span: shift_span(span, offset),
+            value,
+        },
+        Expr::Var { span, name } => Expr::Var {
+            span: shift_span(span, offset),
+            name,
+        },
+        Expr::Env { span, name } => Expr::Env {
+            span: shift_span(span, offset),
+            name,
+        },
+        Expr::List { span, items } => Expr::List {
+            span: shift_span(span, offset),
+            items: items
+                .into_iter()
+                .map(|item| shift_expr(item, offset))
+                .collect(),
+        },
+        Expr::Map { span, entries } => Expr::Map {
+            span: shift_span(span, offset),
+            entries: entries
+                .into_iter()
+                .map(|(key, value)| (key, shift_expr(value, offset)))
+                .collect(),
+        },
+        Expr::Now { span } => Expr::Now {
+            span: shift_span(span, offset),
+        },
+        Expr::Field { span, base, field } => Expr::Field {
+            span: shift_span(span, offset),
+            base: Box::new(shift_expr(*base, offset)),
+            field,
+        },
+        Expr::Unary { span, op, expr } => Expr::Unary {
+            span: shift_span(span, offset),
+            op,
+            expr: Box::new(shift_expr(*expr, offset)),
+        },
+        Expr::Binary {
+            span,
+            op,
+            left,
+            right,
+        } => Expr::Binary {
+            span: shift_span(span, offset),
+            op,
+            left: Box::new(shift_expr(*left, offset)),
+            right: Box::new(shift_expr(*right, offset)),
+        },
+    }
+}
+
+fn shift_item(item: Item, offset: usize) -> Item {
+    Item {
+        span: shift_span(item.span, offset),
+        kind: match item.kind {
+            ItemKind::Expr(expr) => ItemKind::Expr(shift_expr(expr, offset)),
+            ItemKind::Word(word) => ItemKind::Word(word),
+            ItemKind::Dur(dur) => ItemKind::Dur(dur),
+            ItemKind::Opt { name, value } => ItemKind::Opt {
+                name,
+                value: match value {
+                    OptVal::Dur(dur) => OptVal::Dur(dur),
+                    OptVal::Word(word) => OptVal::Word(word),
+                    OptVal::Expr(expr) => OptVal::Expr(shift_expr(expr, offset)),
+                },
+            },
+        },
+    }
+}
+
+const DEFAULT_TIMEOUT: DurationMs = DurationMs::from_millis(10_000);
+const DEFAULT_MOVE: DurationMs = DurationMs::from_millis(300);
+const DEFAULT_TYPE_DELAY: DurationMs = DurationMs::from_millis(12);
+
+pub fn lower_line(line: RawLine) -> Result<Line, SyntaxError> {
+    match line {
+        RawLine::Assign { span, name, expr } => Ok(Line {
+            span,
+            kind: LineKind::Stmt(StmtKind::Assign { name, expr }),
+        }),
+        RawLine::Command { span, path, items } => {
+            let kind = lower_command(&path, span.clone(), &items)?;
+            Ok(Line { span, kind })
+        }
+    }
+}
+
+fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, SyntaxError> {
+    if matches!(
+        path,
+        "web.move"
+            | "web.type"
+            | "web.press"
+            | "web.screenshot"
+            | "web.eval"
+            | "mouse.drag"
+            | "mouse.scroll"
+    ) {
+        return Err(SyntaxError::new(
+            span,
+            format!("{path} is not available in this version"),
+        ));
+    }
+
+    let mut bag = Bag::collect(items)?;
+    let kind = match path {
+        "if" => return if_cmd(&mut bag, span),
+        "else" => {
+            bag.empty(span.clone())?;
+            return Ok(LineKind::Else);
+        }
+        "end" => {
+            bag.empty(span)?;
+            return Ok(LineKind::End);
+        }
+        "break" => {
+            bag.empty(span)?;
+            return Ok(LineKind::Stmt(StmtKind::Break));
+        }
+        "repeat" => return repeat_cmd(&mut bag, span),
+        "include" => return include_cmd(&mut bag, span),
+        "assert" => assert_cmd(&mut bag, span)?,
+        "sleep" => sleep(&mut bag, span)?,
+        "log" => log_cmd(&mut bag, span)?,
+        "exit" => exit_cmd(&mut bag, span)?,
+        "web.open" => web_open(&mut bag, span)?,
+        "web.close" => {
+            bag.empty(span)?;
+            StmtKind::WebClose
+        }
+        "web.goto" => web_goto(&mut bag, span)?,
+        "web.click" => web_click(&mut bag, span)?,
+        "web.fill" => web_fill(&mut bag, span)?,
+        "web.wait_for" => web_wait(&mut bag, span)?,
+        "web.read" => web_read(&mut bag, span)?,
+        "web.select" => web_select(&mut bag, span)?,
+        "mouse.move" => mouse_move(&mut bag, span)?,
+        "mouse.click" => mouse_click(&mut bag, span, Button::Left, 1)?,
+        "mouse.double_click" => mouse_click(&mut bag, span, Button::Left, 2)?,
+        "mouse.right_click" => mouse_click(&mut bag, span, Button::Right, 1)?,
+        "kb.type" => kb_type(&mut bag, span)?,
+        "kb.key" => kb_key(&mut bag, span)?,
+        "kb.hotkey" => kb_hotkey(&mut bag, span)?,
+        "save.text" => save_text(&mut bag, span)?,
+        "save.csv" => save_csv(&mut bag, span)?,
+        "save.json" => save_json(&mut bag, span)?,
+        "win.find" => win_find(&mut bag, span)?,
+        "win.activate" => win_activate(&mut bag, span)?,
+        "win.wait" => win_wait(&mut bag, span)?,
+        "win.active" => win_active(&mut bag, span)?,
+        "win.list" => win_list(&mut bag, span)?,
+        _ => return Err(SyntaxError::new(span, format!("unknown command {path}"))),
+    };
+    Ok(LineKind::Stmt(kind))
+}
+
+struct Bag<'a> {
+    exprs: Vec<&'a Expr>,
+    words: Vec<(&'a str, Span)>,
+    durs: Vec<DurationMs>,
+    into_var: Option<String>,
+    opts: BTreeMap<&'a str, (&'a OptVal, Span)>,
+    flags: BTreeMap<&'a str, Span>,
+}
+
+impl<'a> Bag<'a> {
+    fn collect(items: &'a [Item]) -> Result<Self, SyntaxError> {
+        let mut exprs = Vec::new();
+        let mut words = Vec::new();
+        let mut durs = Vec::new();
+        let mut into_var = None;
+        let mut opts = BTreeMap::new();
+        let mut flags = BTreeMap::new();
+        let mut index = 0;
+        while index < items.len() {
+            match &items[index].kind {
+                ItemKind::Dur(dur) => {
+                    durs.push(*dur);
+                    index += 1;
+                }
+                ItemKind::Word(word) if word == "into" => {
+                    let marker = items[index].span.clone();
+                    let next = items.get(index + 1);
+                    let name = match next.map(|item| &item.kind) {
+                        Some(ItemKind::Expr(Expr::Var { name, .. })) => name.clone(),
+                        _ => {
+                            return Err(SyntaxError::new(marker, "into expects $variable"));
+                        }
+                    };
+                    if into_var.is_some() {
+                        return Err(SyntaxError::new(marker, "into is repeated"));
+                    }
+                    into_var = Some(name);
+                    index += 2;
+                }
+                ItemKind::Word(word)
+                    if matches!(word.as_str(), "secret" | "rel" | "human" | "append") =>
+                {
+                    let span = items[index].span.clone();
+                    if flags.insert(word.as_str(), span.clone()).is_some() {
+                        return Err(SyntaxError::new(span, format!("repeated flag {word}")));
+                    }
+                    index += 1;
+                }
+                ItemKind::Word(word) => {
+                    words.push((word.as_str(), items[index].span.clone()));
+                    index += 1;
+                }
+                ItemKind::Opt { name, value } => {
+                    let span = items[index].span.clone();
+                    if opts.insert(name.as_str(), (value, span.clone())).is_some() {
+                        return Err(SyntaxError::new(span, format!("repeated option {name}")));
+                    }
+                    index += 1;
+                }
+                ItemKind::Expr(expr) => {
+                    exprs.push(expr);
+                    index += 1;
+                }
+            }
+        }
+        Ok(Self {
+            exprs,
+            words,
+            durs,
+            into_var,
+            opts,
+            flags,
+        })
+    }
+
+    fn empty(&self, span: Span) -> Result<(), SyntaxError> {
+        if self.exprs.is_empty()
+            && self.words.is_empty()
+            && self.durs.is_empty()
+            && self.opts.is_empty()
+            && self.flags.is_empty()
+            && self.into_var.is_none()
+        {
+            Ok(())
+        } else {
+            Err(SyntaxError::new(span, "this command takes no arguments"))
+        }
+    }
+
+    fn take_expr(&mut self, what: &str, span: &Span) -> Result<&'a Expr, SyntaxError> {
+        if self.exprs.is_empty() {
+            Err(SyntaxError::new(span.clone(), format!("missing {what}")))
+        } else {
+            Ok(self.exprs.remove(0))
+        }
+    }
+
+    fn finish(&self, span: &Span) -> Result<(), SyntaxError> {
+        if let Some(expr) = self.exprs.first() {
+            return Err(SyntaxError::new(expr.span(), "unexpected argument"));
+        }
+        if let Some((word, word_span)) = self.words.first() {
+            return Err(SyntaxError::new(
+                word_span.clone(),
+                format!("unexpected {word}"),
+            ));
+        }
+        if !self.durs.is_empty() {
+            return Err(SyntaxError::new(span.clone(), "unexpected duration"));
+        }
+        if let Some(name) = self.into_var.as_ref() {
+            return Err(SyntaxError::new(
+                span.clone(),
+                format!("into ${name} is not used by this command"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_word(&mut self, what: &str, span: &Span) -> Result<String, SyntaxError> {
+        if self.words.is_empty() {
+            Err(SyntaxError::new(span.clone(), format!("missing {what}")))
+        } else {
+            Ok(self.words.remove(0).0.to_owned())
+        }
+    }
+
+    fn flag(&mut self, name: &str) -> bool {
+        self.flags.remove(name).is_some()
+    }
+
+    fn reject_unknown_flags(&self, allowed: &[&str], span: &Span) -> Result<(), SyntaxError> {
+        for (name, flag_span) in &self.flags {
+            if *name == "human" {
+                return Err(SyntaxError::new(
+                    flag_span.clone(),
+                    "human mouse moves are not available in this version",
+                ));
+            }
+            if !allowed.contains(name) {
+                return Err(SyntaxError::new(
+                    flag_span.clone(),
+                    format!("unexpected flag {name}"),
+                ));
+            }
+        }
+        let _ = span;
+        Ok(())
+    }
+
+    fn opt(&mut self, name: &str) -> Option<(&'a OptVal, Span)> {
+        self.opts.remove(name)
+    }
+
+    fn reject_unknown_opts(&self) -> Result<(), SyntaxError> {
+        if let Some((name, (_, span))) = self.opts.iter().next() {
+            Err(SyntaxError::new(
+                span.clone(),
+                format!("unknown option {name}"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn sleep(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    if bag.durs.len() != 1 || !bag.exprs.is_empty() || !bag.words.is_empty() {
+        return Err(SyntaxError::new(
+            span,
+            "sleep expects one duration, such as 500ms, 2s, or 1m",
+        ));
+    }
+    let dur = bag.durs.remove(0);
+    bag.finish(&span)?;
+    Ok(StmtKind::Sleep { dur })
+}
+
+fn log_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let expr = bag.take_expr("text", &span)?.clone();
+    bag.finish(&span)?;
+    Ok(StmtKind::Log { expr })
+}
+
+fn exit_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let code = if bag.exprs.is_empty() {
+        CodeExpr::Lit(0)
+    } else {
+        match bag.take_expr("exit code", &span)? {
+            Expr::Int { value, .. } => {
+                let code = i32::try_from(*value).map_err(|_| {
+                    SyntaxError::new(span.clone(), "exit code does not fit in an integer")
+                })?;
+                CodeExpr::Lit(code)
+            }
+            Expr::Var { span, name } => CodeExpr::Var {
+                span: span.clone(),
+                name: name.clone(),
+            },
+            other => {
+                return Err(SyntaxError::new(
+                    other.span(),
+                    "exit code must be an integer",
+                ));
+            }
+        }
+    };
+    bag.finish(&span)?;
+    Ok(StmtKind::Exit { code })
+}
+
+fn web_open(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let browser = match bag.opt("browser") {
+        None => "chromium".to_owned(),
+        Some((OptVal::Word(word), opt_span)) => {
+            if word != "chromium" {
+                return Err(SyntaxError::new(
+                    opt_span,
+                    "only chromium is supported in this version",
+                ));
+            }
+            word.clone()
+        }
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "browser expects chromium"));
+        }
+    };
+    let headless_was_set = bag.opts.contains_key("headless");
+    let headless = match bag.opt("headless") {
+        None => false,
+        Some((OptVal::Expr(Expr::Bool { value, .. }), _)) => *value,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "headless expects true or false"));
+        }
+    };
+    let profile = match bag.opt("profile") {
+        None => None,
+        Some((OptVal::Expr(expr), _)) => Some(expr.clone()),
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "profile expects a string"));
+        }
+    };
+    let attach = match bag.opt("attach") {
+        None => None,
+        Some((OptVal::Expr(expr), _)) => Some(expr.clone()),
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "attach expects a url"));
+        }
+    };
+    if attach.is_some() && (profile.is_some() || headless_was_set) {
+        return Err(SyntaxError::new(
+            span,
+            "attach cannot be combined with profile or headless",
+        ));
+    }
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebOpen(WebOpen {
+        browser,
+        headless,
+        profile,
+        attach,
+    }))
+}
+
+fn web_goto(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let url = bag.take_expr("url", &span)?.clone();
+    let wait = match bag.opt("wait") {
+        None => LoadWait::Load,
+        Some((OptVal::Word(word), opt_span)) => match word.as_str() {
+            "load" => LoadWait::Load,
+            "idle" => LoadWait::Idle,
+            _ => {
+                return Err(SyntaxError::new(opt_span, "wait expects load or idle"));
+            }
+        },
+        Some((_, opt_span)) => return Err(SyntaxError::new(opt_span, "wait expects load or idle")),
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebGoto(WebGoto { url, wait }))
+}
+
+fn web_click(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let button = match bag.opt("button") {
+        None => Button::Left,
+        Some((OptVal::Word(word), opt_span)) => parse_button(word, opt_span)?,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(
+                opt_span,
+                "button expects left, right, or middle",
+            ));
+        }
+    };
+    let count = match bag.opt("count") {
+        None => 1,
+        Some((
+            OptVal::Expr(Expr::Int {
+                value,
+                span: expr_span,
+            }),
+            _,
+        )) => u8::try_from(*value)
+            .ok()
+            .filter(|count| *count >= 1)
+            .ok_or_else(|| SyntaxError::new(expr_span.clone(), "count must be from 1 to 255"))?,
+        Some((_, opt_span)) => return Err(SyntaxError::new(opt_span, "count expects a number")),
+    };
+    let timeout = timeout_opt(bag)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebClick(WebClick {
+        selector,
+        button,
+        count,
+        timeout,
+    }))
+}
+
+fn web_fill(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["secret"], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let text = bag.take_expr("text", &span)?.clone();
+    let secret = bag.flag("secret");
+    let timeout = timeout_opt(bag)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebFill(WebFill {
+        selector,
+        text,
+        secret,
+        timeout,
+    }))
+}
+
+fn web_wait(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let state = match bag.opt("state") {
+        None => ElementState::Visible,
+        Some((OptVal::Word(word), opt_span)) => match word.as_str() {
+            "visible" => ElementState::Visible,
+            "hidden" => ElementState::Hidden,
+            "attached" => ElementState::Attached,
+            _ => {
+                return Err(SyntaxError::new(
+                    opt_span,
+                    "state expects visible, hidden, or attached",
+                ));
+            }
+        },
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(
+                opt_span,
+                "state expects visible, hidden, or attached",
+            ));
+        }
+    };
+    let timeout = timeout_opt(bag)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebWait(WebWait {
+        selector,
+        state,
+        timeout,
+    }))
+}
+
+fn web_read(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let attr = match bag.opt("attr") {
+        None => None,
+        Some((OptVal::Word(word), _)) => Some(word.clone()),
+        Some((OptVal::Expr(Expr::String { parts, .. }), opt_span)) => {
+            Some(plain_string(parts, opt_span)?)
+        }
+        Some((_, opt_span)) => return Err(SyntaxError::new(opt_span, "attr expects a name")),
+    };
+    let into = bag
+        .into_var
+        .clone()
+        .ok_or_else(|| SyntaxError::new(span.clone(), "web.read expects into $variable"))?;
+    bag.into_var = None;
+    let timeout = timeout_opt(bag)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebRead(WebRead {
+        selector,
+        attr,
+        into,
+        timeout,
+    }))
+}
+
+fn web_select(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let selector = bag.take_expr("selector", &span)?.clone();
+    let value = bag.take_expr("value", &span)?.clone();
+    let by = match bag.opt("by") {
+        None => SelectBy::Value,
+        Some((OptVal::Word(word), opt_span)) => match word.as_str() {
+            "value" => SelectBy::Value,
+            "label" => SelectBy::Label,
+            _ => return Err(SyntaxError::new(opt_span, "by expects value or label")),
+        },
+        Some((_, opt_span)) => return Err(SyntaxError::new(opt_span, "by expects value or label")),
+    };
+    let timeout = timeout_opt(bag)?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WebSelect(WebSelect {
+        selector,
+        value,
+        by,
+        timeout,
+    }))
+}
+
+fn mouse_move(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["rel"], &span)?;
+    let x = bag.take_expr("x", &span)?.clone();
+    let y = bag.take_expr("y", &span)?.clone();
+    let relative = bag.flag("rel");
+    let dur = match bag.opt("dur") {
+        None => DEFAULT_MOVE,
+        Some((OptVal::Dur(dur), _)) => *dur,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "dur expects a duration"));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::MouseMove(MouseMove {
+        x,
+        y,
+        relative,
+        dur,
+    }))
+}
+
+fn mouse_click(
+    bag: &mut Bag<'_>,
+    span: Span,
+    button: Button,
+    count: u8,
+) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let at = if bag.exprs.len() >= 2 {
+        let x = bag.take_expr("x", &span)?.clone();
+        let y = bag.take_expr("y", &span)?.clone();
+        Some((x, y))
+    } else if bag.exprs.len() == 1 {
+        return Err(SyntaxError::new(
+            bag.exprs[0].span(),
+            "a click needs both x and y, or neither",
+        ));
+    } else {
+        None
+    };
+    let button = match bag.opt("button") {
+        None => button,
+        Some((OptVal::Word(word), opt_span)) => parse_button(word, opt_span)?,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(
+                opt_span,
+                "button expects left, right, or middle",
+            ));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::MouseClick(MouseClick { at, button, count }))
+}
+
+fn kb_type(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let text = bag.take_expr("text", &span)?.clone();
+    let delay = match bag.opt("delay") {
+        None => DEFAULT_TYPE_DELAY,
+        Some((OptVal::Dur(dur), _)) => *dur,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "delay expects a duration"));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::KbType(KbType { text, delay }))
+}
+
+fn kb_key(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let key = one_key(bag, &span)?;
+    bag.finish(&span)?;
+    Ok(StmtKind::KbKey { key })
+}
+
+fn kb_hotkey(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let combo = one_key(bag, &span)?;
+    bag.finish(&span)?;
+    Ok(StmtKind::KbHotkey { combo })
+}
+
+fn one_key(bag: &mut Bag<'_>, span: &Span) -> Result<String, SyntaxError> {
+    if !bag.words.is_empty() {
+        return bag.take_word("key", span);
+    }
+    if let Some(expr) = bag.exprs.first() {
+        let text = match expr {
+            Expr::String { parts, span } => plain_string(parts, span.clone())?,
+            _ => {
+                return Err(SyntaxError::new(expr.span(), "expected a key name"));
+            }
+        };
+        bag.exprs.remove(0);
+        return Ok(text);
+    }
+    Err(SyntaxError::new(span.clone(), "missing key"))
+}
+
+fn plain_string(parts: &[crate::Part], span: Span) -> Result<String, SyntaxError> {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            crate::Part::Lit(lit) => text.push_str(lit),
+            crate::Part::Var { span, .. } | crate::Part::Env { span, .. } => {
+                return Err(SyntaxError::new(
+                    span.clone(),
+                    "this option does not allow interpolation",
+                ));
+            }
+            crate::Part::Group(expr) => {
+                return Err(SyntaxError::new(
+                    expr.span(),
+                    "this option does not allow interpolation",
+                ));
+            }
+        }
+    }
+    let _ = span;
+    Ok(text)
+}
+
+fn parse_button(word: &str, span: Span) -> Result<Button, SyntaxError> {
+    match word {
+        "left" => Ok(Button::Left),
+        "right" => Ok(Button::Right),
+        "middle" => Ok(Button::Middle),
+        _ => Err(SyntaxError::new(
+            span,
+            "button expects left, right, or middle",
+        )),
+    }
+}
+
+fn timeout_opt(bag: &mut Bag<'_>) -> Result<DurationMs, SyntaxError> {
+    named_timeout(bag, "timeout", DEFAULT_TIMEOUT)
+}
+
+fn named_timeout(
+    bag: &mut Bag<'_>,
+    name: &str,
+    default: DurationMs,
+) -> Result<DurationMs, SyntaxError> {
+    match bag.opt(name) {
+        None => Ok(default),
+        Some((OptVal::Dur(dur), _)) => Ok(*dur),
+        Some((_, span)) => Err(SyntaxError::new(span, format!("{name} expects a duration"))),
+    }
+}
+
+fn if_cmd(bag: &mut Bag<'_>, span: Span) -> Result<LineKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let cond = bag.take_expr("condition", &span)?.clone();
+    bag.finish(&span)?;
+    Ok(LineKind::If(cond))
+}
+
+fn repeat_cmd(bag: &mut Bag<'_>, span: Span) -> Result<LineKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    if bag.words.first().is_some_and(|(word, _)| *word == "while") {
+        bag.words.remove(0);
+        let cond = bag.take_expr("condition", &span)?.clone();
+        bag.finish(&span)?;
+        return Ok(LineKind::RepeatWhile(cond));
+    }
+    let count = bag.take_expr("count", &span)?.clone();
+    let index = if bag.words.first().is_some_and(|(word, _)| *word == "as") {
+        let marker = bag.words.remove(0).1;
+        match bag.exprs.first() {
+            Some(Expr::Var { name, .. }) => {
+                let name = name.clone();
+                bag.exprs.remove(0);
+                Some(name)
+            }
+            _ => return Err(SyntaxError::new(marker, "as expects $variable")),
+        }
+    } else {
+        None
+    };
+    bag.finish(&span)?;
+    Ok(LineKind::RepeatCount { count, index })
+}
+
+fn include_cmd(bag: &mut Bag<'_>, span: Span) -> Result<LineKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let expr = bag.take_expr("path", &span)?;
+    let path = match expr {
+        Expr::String { parts, span } => plain_string(parts, span.clone())?,
+        other => {
+            return Err(SyntaxError::new(
+                other.span(),
+                "include expects a file path",
+            ));
+        }
+    };
+    if path.is_empty() {
+        return Err(SyntaxError::new(span, "include expects a file path"));
+    }
+    bag.finish(&span)?;
+    Ok(LineKind::Stmt(StmtKind::Include { path }))
+}
+
+fn assert_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let cond = bag.take_expr("condition", &span)?.clone();
+    let message = if bag.exprs.is_empty() {
+        None
+    } else {
+        Some(bag.take_expr("message", &span)?.clone())
+    };
+    bag.finish(&span)?;
+    Ok(StmtKind::Assert { cond, message })
+}
+
+fn save_text(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["append"], &span)?;
+    let path = bag.take_expr("path", &span)?.clone();
+    let text = bag.take_expr("text", &span)?.clone();
+    let append = bag.flag("append");
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::SaveText { path, text, append })
+}
+
+fn save_csv(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["append"], &span)?;
+    let path = bag.take_expr("path", &span)?.clone();
+    let row = bag.take_expr("row", &span)?.clone();
+    let header = match bag.opt("header") {
+        None => None,
+        Some((OptVal::Expr(expr), _)) => Some(expr.clone()),
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(opt_span, "header expects a list"));
+        }
+    };
+    let append = bag.flag("append");
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::SaveCsv {
+        path,
+        row,
+        header,
+        append,
+    })
+}
+
+fn save_json(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["append"], &span)?;
+    let path = bag.take_expr("path", &span)?.clone();
+    let value = bag.take_expr("value", &span)?.clone();
+    let append = bag.flag("append");
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::SaveJson {
+        path,
+        value,
+        append,
+    })
+}
+
+fn win_find(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let title = bag.take_expr("title", &span)?.clone();
+    let class = optional_text_opt(bag, "class")?;
+    let pid = optional_expr_opt(bag, "pid")?;
+    let into = take_into(bag, &span, "win.find")?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinFind {
+        title,
+        class,
+        pid,
+        into,
+    })
+}
+
+fn win_activate(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let target = bag.take_expr("window", &span)?.clone();
+    let timeout = named_timeout(bag, "timeout", DurationMs::from_millis(2_000))?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinActivate { target, timeout })
+}
+
+fn win_wait(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let title = bag.take_expr("title", &span)?.clone();
+    let class = optional_text_opt(bag, "class")?;
+    let timeout = named_timeout(bag, "timeout", DEFAULT_TIMEOUT)?;
+    let into = bag.into_var.clone();
+    bag.into_var = None;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinWait {
+        title,
+        class,
+        timeout,
+        into,
+    })
+}
+
+fn win_active(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let into = take_into(bag, &span, "win.active")?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinActive { into })
+}
+
+fn win_list(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let into = bag.into_var.clone();
+    bag.into_var = None;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::WinList { into })
+}
+
+fn take_into(bag: &mut Bag<'_>, span: &Span, command: &str) -> Result<String, SyntaxError> {
+    match bag.into_var.take() {
+        Some(name) => Ok(name),
+        None => Err(SyntaxError::new(
+            span.clone(),
+            format!("{command} expects into $variable"),
+        )),
+    }
+}
+
+fn optional_text_opt(bag: &mut Bag<'_>, name: &str) -> Result<Option<Expr>, SyntaxError> {
+    match bag.opt(name) {
+        None => Ok(None),
+        Some((OptVal::Word(word), span)) => Ok(Some(Expr::String {
+            span,
+            parts: vec![crate::Part::Lit(word.clone())],
+        })),
+        Some((OptVal::Expr(expr), _)) => Ok(Some(expr.clone())),
+        Some((_, span)) => Err(SyntaxError::new(span, format!("{name} expects text"))),
+    }
+}
+
+fn optional_expr_opt(bag: &mut Bag<'_>, name: &str) -> Result<Option<Expr>, SyntaxError> {
+    match bag.opt(name) {
+        None => Ok(None),
+        Some((OptVal::Expr(expr), _)) => Ok(Some(expr.clone())),
+        Some((OptVal::Word(word), span)) => {
+            let value: i64 = word
+                .parse()
+                .map_err(|_| SyntaxError::new(span.clone(), format!("{name} expects a number")))?;
+            Ok(Some(Expr::Int { span, value }))
+        }
+        Some((_, span)) => Err(SyntaxError::new(span, format!("{name} expects a number"))),
+    }
+}

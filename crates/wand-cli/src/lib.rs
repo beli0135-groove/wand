@@ -1,0 +1,309 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod doctor;
+mod render;
+
+use std::fs;
+use std::path::Path;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use wand_browser::{Browser, CdpBrowser, MockBrowser, find_chromium};
+use wand_desktop::{
+    BackendKind, DesktopInput, MockDesktop, SessionKind, SessionSnapshot, UinputDesktop,
+    XTestDesktop, select_backend,
+};
+use wand_ir::lower;
+use wand_runtime::{Env, execute};
+use wand_syntax::{expand_includes, format_source, parse};
+use wand_window::{
+    EwmhWindow, KwinWindow, MockWindow, WindowBackendKind, WindowSession, select_window_backend,
+};
+
+pub use doctor::{DoctorReport, diagnose};
+pub use render::render_error;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wand",
+    version,
+    about = "Automation scripting for Linux desktops and browsers"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run a script.
+    Run {
+        file: std::path::PathBuf,
+        /// Input backend. `auto` follows the session.
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+        /// Print the actions and do not touch the desktop or the browser.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Parse and check a script.
+    Check { file: std::path::PathBuf },
+    /// Report the session and missing dependencies.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewrite a script in the canonical layout.
+    Fmt {
+        file: std::path::PathBuf,
+        /// Exit non-zero when the file would change, and do not write it.
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BackendArg {
+    Auto,
+    Uinput,
+    Xtest,
+}
+
+pub fn dispatch(cli: Cli) -> Result<i32, String> {
+    match cli.command {
+        Command::Check { file } => {
+            let (source, _) = load_checked(&file)?;
+            let _ = source;
+            Ok(0)
+        }
+        Command::Doctor { json } => {
+            let report = live_report();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+                );
+            } else {
+                print!("{}", report.text());
+            }
+            Ok(0)
+        }
+        Command::Run {
+            file,
+            backend,
+            dry_run,
+        } => run_file(&file, backend, dry_run),
+        Command::Fmt { file, check } => format_file(&file, check),
+    }
+}
+
+fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, String> {
+    let (source, program) = load_checked(file)?;
+    let forced = match backend {
+        BackendArg::Auto => None,
+        BackendArg::Uinput => Some(BackendKind::Uinput),
+        BackendArg::Xtest => Some(BackendKind::XTest),
+    };
+    let snapshot = SessionSnapshot::detect();
+    let choice = if program.needs_desktop() && !dry_run {
+        Some(
+            select_backend(&snapshot, forced).map_err(|err| match err.hint {
+                Some(hint) => format!("{}\n{hint}", err.message),
+                None => err.message,
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let env = std::env::vars().collect::<Env>();
+    let outcome = if dry_run || choice.is_none() {
+        let mut desktop = MockDesktop::default();
+        run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+    } else {
+        match choice.map(|choice| choice.kind) {
+            Some(BackendKind::Uinput) => {
+                let mut desktop = UinputDesktop::open().map_err(|err| err.message)?;
+                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+            }
+            Some(BackendKind::XTest) => {
+                let mut desktop = XTestDesktop::connect().map_err(|err| err.message)?;
+                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+            }
+            None => return Err("internal: desktop backend was not chosen".to_owned()),
+        }
+    }
+    .map_err(|err| render_error(&file.display().to_string(), &source, err.span, &err.message))?;
+    for line in &outcome.logs {
+        eprintln!("{line}");
+    }
+    if dry_run {
+        for line in &outcome.trace {
+            println!("{line}");
+        }
+    }
+    Ok(outcome.code)
+}
+
+fn run_with_desktop(
+    source: &str,
+    program: &wand_ir::Program,
+    env: &Env,
+    dry_run: bool,
+    snapshot: &SessionSnapshot,
+    desktop: &mut impl DesktopInput,
+) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
+    if program.needs_browser() && !dry_run {
+        let mut browser = CdpBrowser::default();
+        run_with_browser(
+            source,
+            program,
+            env,
+            dry_run,
+            snapshot,
+            desktop,
+            &mut browser,
+        )
+    } else {
+        let mut browser = MockBrowser::default();
+        run_with_browser(
+            source,
+            program,
+            env,
+            dry_run,
+            snapshot,
+            desktop,
+            &mut browser,
+        )
+    }
+}
+
+fn run_with_browser(
+    source: &str,
+    program: &wand_ir::Program,
+    env: &Env,
+    dry_run: bool,
+    snapshot: &SessionSnapshot,
+    desktop: &mut impl DesktopInput,
+    browser: &mut impl Browser,
+) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
+    if program.needs_windows() && !dry_run {
+        let kind = select_window_backend(&window_session(snapshot))
+            .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.message))?;
+        match kind {
+            WindowBackendKind::Kwin => {
+                let mut windows = block_on(async {
+                    KwinWindow::connect()
+                        .await
+                        .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.message))
+                })?;
+                block_on(execute(
+                    source,
+                    program,
+                    env,
+                    dry_run,
+                    desktop,
+                    browser,
+                    &mut windows,
+                ))
+            }
+            WindowBackendKind::Ewmh => {
+                let mut windows = EwmhWindow::connect()
+                    .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.message))?;
+                block_on(execute(
+                    source,
+                    program,
+                    env,
+                    dry_run,
+                    desktop,
+                    browser,
+                    &mut windows,
+                ))
+            }
+        }
+    } else {
+        let mut windows = MockWindow::default();
+        block_on(execute(
+            source,
+            program,
+            env,
+            dry_run,
+            desktop,
+            browser,
+            &mut windows,
+        ))
+    }
+}
+
+fn window_session(snapshot: &SessionSnapshot) -> WindowSession {
+    let kind = snapshot.session_kind();
+    WindowSession {
+        wayland: kind == SessionKind::Wayland,
+        x11: kind == SessionKind::X11,
+        desktop: snapshot.desktop_name().to_owned(),
+    }
+}
+
+fn format_file(file: &Path, check: bool) -> Result<i32, String> {
+    let source = fs::read_to_string(file).map_err(|err| format!("{}: {err}", file.display()))?;
+    let name = file.display().to_string();
+    let formatted =
+        format_source(&source).map_err(|errors| render_errors(&name, &source, &errors))?;
+    if check {
+        if formatted != source {
+            eprintln!("{name} would be reformatted");
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    if formatted != source {
+        fs::write(file, formatted).map_err(|err| format!("{}: {err}", file.display()))?;
+    }
+    Ok(0)
+}
+
+fn load_checked(file: &Path) -> Result<(String, wand_ir::Program), String> {
+    let raw = fs::read_to_string(file).map_err(|err| format!("{}: {err}", file.display()))?;
+    let (name, source) = match expand_includes(&raw, file) {
+        Ok(source) => (file.display().to_string(), source),
+        Err(err) => return Err(render_errors(&err.name, &err.source, &err.errors)),
+    };
+    let script = parse(&source).map_err(|errors| render_errors(&name, &source, &errors))?;
+    let program =
+        lower(&script).map_err(|err| render_error(&name, &source, err.span, &err.message))?;
+    Ok((source, program))
+}
+
+fn render_errors(name: &str, source: &str, errors: &[wand_syntax::SyntaxError]) -> String {
+    errors
+        .iter()
+        .map(|err| render_error(name, source, err.span.clone(), &err.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn live_report() -> DoctorReport {
+    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let browser = find_chromium().map(|path| path.display().to_string());
+    diagnose(&os_release, &SessionSnapshot::detect(), browser)
+}
+
+fn block_on<T>(
+    future: impl std::future::Future<Output = Result<T, wand_runtime::RuntimeError>>,
+) -> Result<T, wand_runtime::RuntimeError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.to_string()))?;
+    runtime.block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_backend_fails_to_parse() {
+        let result = Cli::try_parse_from(["wand", "run", "a.wand", "--backend", "portal"]);
+        assert!(result.is_err());
+    }
+}

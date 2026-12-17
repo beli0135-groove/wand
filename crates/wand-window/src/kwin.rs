@@ -1,0 +1,300 @@
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use tokio::sync::oneshot;
+use zbus::interface;
+use zbus::proxy::Proxy;
+
+use crate::{WindowControl, WindowError, WindowInfo, WindowTarget};
+
+#[derive(Debug, Deserialize)]
+struct Listed {
+    windows: Vec<ListedWindow>,
+    active: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedWindow {
+    handle: String,
+    title: String,
+    class: String,
+    pid: i32,
+}
+
+struct Bridge {
+    tx: Mutex<Option<oneshot::Sender<String>>>,
+}
+
+#[interface(name = "dev.wand.Window")]
+impl Bridge {
+    #[zbus(name = "reply")]
+    fn reply(&self, payload: String) {
+        let Ok(mut slot) = self.tx.lock() else {
+            return;
+        };
+        if let Some(sender) = slot.take() {
+            let _ = sender.send(payload);
+        }
+    }
+}
+
+pub struct KwinWindow {
+    connection: zbus::Connection,
+    service: String,
+}
+
+impl KwinWindow {
+    pub async fn connect() -> Result<Self, WindowError> {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| WindowError::new(format!("could not reach the session bus: {err}")))?;
+        let service = format!("dev.wand.pid{}", std::process::id());
+        connection
+            .request_name(service.as_str())
+            .await
+            .map_err(|err| WindowError::new(format!("could not claim {service}: {err}")))?;
+        Ok(Self {
+            connection,
+            service,
+        })
+    }
+
+    async fn snapshot(&self) -> Result<Listed, WindowError> {
+        let script = r#"
+const wins = workspace.windowList();
+const out = [];
+for (const w of wins) {
+  out.push({
+    handle: String(w.internalId),
+    title: String(w.caption),
+    class: String(w.resourceClass),
+    pid: w.pid
+  });
+}
+const active = workspace.activeWindow;
+const payload = JSON.stringify({
+  windows: out,
+  active: active ? String(active.internalId) : ""
+});
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", payload);
+"#;
+        let payload = self.run_script(script, None).await?;
+        serde_json::from_str(&payload)
+            .map_err(|err| WindowError::new(format!("KWin returned {payload}: {err}")))
+    }
+
+    async fn run_script(&self, body: &str, handle: Option<&str>) -> Result<String, WindowError> {
+        let (tx, rx) = oneshot::channel();
+        let bridge = Bridge {
+            tx: Mutex::new(Some(tx)),
+        };
+        self.connection
+            .object_server()
+            .at("/dev/wand/Window", bridge)
+            .await
+            .map_err(|err| WindowError::new(err.to_string()))?;
+        let service = &self.service;
+        let mut source = body.replace("SERVICE", &format!("\"{service}\""));
+        if let Some(handle) = handle {
+            source = source.replace("HANDLE", &format!("\"{handle}\""));
+        }
+        source = format!(
+            "try {{\n{source}\n}} catch (e) {{\n  callDBus(\"{service}\", \"/dev/wand/Window\", \"dev.wand.Window\", \"reply\", \"error:\" + e);\n}}\n"
+        );
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("wand-kwin-{}.js", std::process::id()));
+        std::fs::write(&path, &source).map_err(|err| WindowError::new(err.to_string()))?;
+        let path_text = path.display().to_string();
+        let scripting = Proxy::new(
+            &self.connection,
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+        )
+        .await
+        .map_err(|err| WindowError::new(err.to_string()))?;
+        let script_id: i32 = scripting
+            .call("loadScript", &(path_text.clone(),))
+            .await
+            .map_err(|err| WindowError::new(format!("KWin loadScript failed: {err}")))?;
+        let loaded_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let loaded: bool = scripting
+                .call("isScriptLoaded", &(path_text.clone(),))
+                .await
+                .map_err(|err| WindowError::new(format!("KWin isScriptLoaded failed: {err}")))?;
+            if loaded {
+                break;
+            }
+            if Instant::now() >= loaded_deadline {
+                let _: Result<(), zbus::Error> =
+                    scripting.call("unloadScript", &(path_text.clone(),)).await;
+                let _ = std::fs::remove_file(&path);
+                let _ = self
+                    .connection
+                    .object_server()
+                    .remove::<Bridge, _>("/dev/wand/Window")
+                    .await;
+                return Err(WindowError::new(format!("KWin did not load {path_text}")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let script_path = format!("/Scripting/Script{script_id}");
+        let script = Proxy::new(
+            &self.connection,
+            "org.kde.KWin",
+            script_path.as_str(),
+            "org.kde.kwin.Script",
+        )
+        .await
+        .map_err(|err| WindowError::new(err.to_string()))?;
+        let _: () = script
+            .call("run", &())
+            .await
+            .map_err(|err| WindowError::new(format!("KWin script failed to run: {err}")))?;
+        let waited = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        let _: Result<(), zbus::Error> =
+            scripting.call("unloadScript", &(path_text.clone(),)).await;
+        let _ = std::fs::remove_file(&path);
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<Bridge, _>("/dev/wand/Window")
+            .await;
+        let payload = waited
+            .map_err(|_| {
+                WindowError::new(format!(
+                    "timed out waiting for KWin after loading {path_text}"
+                ))
+            })?
+            .map_err(|_| WindowError::new("KWin reply was dropped"))?;
+        if let Some(message) = payload.strip_prefix("error:") {
+            return Err(WindowError::new(format!("KWin script failed: {message}")));
+        }
+        Ok(payload)
+    }
+
+    fn info_from(window: ListedWindow) -> WindowInfo {
+        WindowInfo {
+            title: window.title,
+            class: window.class,
+            pid: window.pid,
+            handle: window.handle,
+        }
+    }
+}
+
+impl WindowControl for KwinWindow {
+    async fn find(
+        &mut self,
+        title: &str,
+        class: Option<&str>,
+        pid: Option<i32>,
+    ) -> Result<WindowInfo, WindowError> {
+        let listed = self.snapshot().await?;
+        listed
+            .windows
+            .into_iter()
+            .find(|window| {
+                window.title.contains(title)
+                    && class.is_none_or(|class| window.class == class)
+                    && pid.is_none_or(|pid| window.pid == pid)
+            })
+            .map(Self::info_from)
+            .ok_or_else(|| WindowError::new(format!("no window matching {title}")))
+    }
+
+    async fn activate(
+        &mut self,
+        target: &WindowTarget,
+        timeout: Duration,
+    ) -> Result<(), WindowError> {
+        let listed = self.snapshot().await?;
+        let handle = match target {
+            WindowTarget::Handle(handle) => handle.clone(),
+            WindowTarget::Title(title) => listed
+                .windows
+                .iter()
+                .find(|window| window.title.contains(title))
+                .map(|window| window.handle.clone())
+                .ok_or_else(|| WindowError::new(format!("no window matching {title}")))?,
+        };
+        let script = r#"
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === HANDLE) {
+    workspace.activeWindow = w;
+    break;
+  }
+}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#;
+        self.run_script(script, Some(&handle)).await?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let listed = self.snapshot().await?;
+            if listed.active == handle {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(WindowError::new(
+                    "timed out waiting for the window to focus",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait(
+        &mut self,
+        title: &str,
+        class: Option<&str>,
+        timeout: Duration,
+    ) -> Result<WindowInfo, WindowError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(info) = self.find(title, class, None).await {
+                return Ok(info);
+            }
+            if Instant::now() >= deadline {
+                return Err(WindowError::new(format!("timed out waiting for {title}")));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn active(&mut self) -> Result<WindowInfo, WindowError> {
+        let listed = self.snapshot().await?;
+        listed
+            .windows
+            .into_iter()
+            .find(|window| window.handle == listed.active)
+            .map(Self::info_from)
+            .ok_or_else(|| WindowError::new("no active window"))
+    }
+
+    async fn list(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
+        let listed = self.snapshot().await?;
+        Ok(listed.windows.into_iter().map(Self::info_from).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::WindowControl;
+
+    #[test]
+    #[ignore = "talks to the KWin session bus and does not move the pointer"]
+    fn lists_windows_on_kde() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut windows = super::KwinWindow::connect().await.expect("kwin");
+            windows.list().await.expect("list");
+        });
+    }
+}

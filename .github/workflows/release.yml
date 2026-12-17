@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.kind }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:stable
+            kind: deb
+          - image: fedora:latest
+            kind: rpm-fedora
+          - image: opensuse/tumbleweed
+            kind: rpm-suse
+          - image: archlinux:latest
+            kind: arch
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -eu
+          case "${{ matrix.kind }}" in
+            deb)
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential ca-certificates curl dpkg-dev git \
+                libxkbcommon-dev pkg-config
+              ;;
+            rpm-fedora)
+              dnf install -y --setopt=install_weak_deps=False \
+                ca-certificates curl gcc git libxkbcommon-devel pkgconf-pkg-config
+              ;;
+            rpm-suse)
+              zypper --non-interactive refresh
+              zypper --non-interactive install --no-recommends \
+                ca-certificates curl gcc git libxkbcommon-devel pkgconf-pkg-config
+              ;;
+            arch)
+              pacman -Syu --noconfirm
+              pacman -S --noconfirm --needed \
+                base-devel ca-certificates curl git libxkbcommon
+              ;;
+          esac
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.99.0
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: packaging/build-release.sh ${{ matrix.kind }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wand-${{ matrix.kind }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Attach packages
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wand-*
+          merge-multiple: true
+          path: dist
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -- * | sort -k 2 > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

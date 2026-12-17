@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wand-syntax",
+    "crates/wand-ir",
+    "crates/wand-desktop",
+    "crates/wand-browser",
+    "crates/wand-runtime",
+    "crates/wand-window",
+    "crates/wand-cli",
+]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.99"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+ariadne = "0.6"
+chumsky = "0.14"
+clap = { version = "4", features = ["derive"] }
+evdev = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "io-util", "sync"] }
+x11rb = { version = "0.14", features = ["xtest"] }
+xkbcommon = "0.9"
+chromiumoxide = "0.9"
+chromiumoxide_cdp = "0.9"
+futures = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

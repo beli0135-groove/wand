@@ -1,0 +1,19 @@
+[package]
+name = "wand-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wand-browser = { path = "../wand-browser" }
+wand-desktop = { path = "../wand-desktop" }
+wand-ir = { path = "../wand-ir" }
+wand-syntax = { path = "../wand-syntax" }
+wand-window = { path = "../wand-window" }
+
+[lints]
+workspace = true
