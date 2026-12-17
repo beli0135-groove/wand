@@ -203,7 +203,70 @@ pub struct MouseMove {
     pub x: Expr,
     pub y: Expr,
     pub relative: bool,
+    pub human: bool,
     pub dur: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseDrag {
+    pub x1: Expr,
+    pub y1: Expr,
+    pub x2: Expr,
+    pub y2: Expr,
+    pub dur: DurationMs,
+    pub human: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseScroll {
+    pub dy: Expr,
+    pub dx: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardMode {
+    Refocus,
+    Pause,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebType {
+    pub selector: Expr,
+    pub text: Expr,
+    pub delay: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPress {
+    pub key: String,
+    pub selector: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebScreenshot {
+    pub path: Expr,
+    pub selector: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebEval {
+    pub source: Expr,
+    pub into: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebMove {
+    pub selector: Expr,
+    pub human: bool,
+    pub offset: Option<(Expr, Expr)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinGuard {
+    pub target: Expr,
+    pub mode: GuardMode,
+    pub timeout: DurationMs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,7 +305,15 @@ pub enum StmtKind {
     WebWait(WebWait),
     WebRead(WebRead),
     WebSelect(WebSelect),
+    WebType(WebType),
+    WebPress(WebPress),
+    WebScreenshot(WebScreenshot),
+    WebEval(WebEval),
+    WebMove(WebMove),
+    WebBringToFront,
     MouseMove(MouseMove),
+    MouseDrag(MouseDrag),
+    MouseScroll(MouseScroll),
     MouseClick(MouseClick),
     KbType(KbType),
     KbKey {
@@ -319,6 +390,14 @@ pub enum StmtKind {
     WinList {
         into: Option<String>,
     },
+    WinClose {
+        target: Expr,
+    },
+    WinMinimize {
+        target: Expr,
+    },
+    WinGuard(WinGuard),
+    WinGuardOff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

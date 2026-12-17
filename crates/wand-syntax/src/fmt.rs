@@ -1,7 +1,8 @@
 use crate::Script;
 use crate::ast::{
-    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, LoadWait, MouseClick, Part, SelectBy,
-    Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect, WebWait,
+    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, LoadWait, MouseClick, Part,
+    SelectBy, Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect,
+    WebWait,
 };
 use crate::error::SyntaxError;
 use crate::parser::parse;
@@ -10,6 +11,9 @@ const DEFAULT_TIMEOUT: DurationMs = DurationMs::from_millis(10_000);
 const DEFAULT_ACTIVATE: DurationMs = DurationMs::from_millis(2_000);
 const DEFAULT_MOVE: DurationMs = DurationMs::from_millis(300);
 const DEFAULT_TYPE_DELAY: DurationMs = DurationMs::from_millis(12);
+const DEFAULT_WEB_TYPE: DurationMs = DurationMs::from_millis(50);
+const DEFAULT_DRAG: DurationMs = DurationMs::from_millis(500);
+const DEFAULT_GUARD: DurationMs = DurationMs::from_millis(30_000);
 
 pub fn format_source(source: &str) -> Result<String, Vec<SyntaxError>> {
     Ok(format_script(&parse(source)?))
@@ -193,7 +197,74 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             if move_.relative {
                 out.push_str(" rel");
             }
+            if move_.human {
+                out.push_str(" human");
+            }
         }
+        StmtKind::MouseDrag(drag) => {
+            out.push_str("mouse.drag ");
+            push_expr(out, &drag.x1, 0, false);
+            out.push(' ');
+            push_expr(out, &drag.y1, 0, false);
+            out.push(' ');
+            push_expr(out, &drag.x2, 0, false);
+            out.push(' ');
+            push_expr(out, &drag.y2, 0, false);
+            push_dur_opt(out, "dur", drag.dur, DEFAULT_DRAG);
+            if drag.human {
+                out.push_str(" human");
+            }
+        }
+        StmtKind::MouseScroll(scroll) => {
+            out.push_str("mouse.scroll ");
+            push_expr(out, &scroll.dy, 0, false);
+            if let Some(dx) = &scroll.dx {
+                out.push(' ');
+                push_expr(out, dx, 0, false);
+            }
+        }
+        StmtKind::WebType(typed) => {
+            out.push_str("web.type ");
+            push_expr(out, &typed.selector, 0, false);
+            out.push(' ');
+            push_expr(out, &typed.text, 0, false);
+            push_dur_opt(out, "delay", typed.delay, DEFAULT_WEB_TYPE);
+        }
+        StmtKind::WebPress(press) => {
+            out.push_str("web.press ");
+            push_word(out, &press.key);
+            if let Some(selector) = &press.selector {
+                out.push(' ');
+                push_expr(out, selector, 0, false);
+            }
+        }
+        StmtKind::WebScreenshot(shot) => {
+            out.push_str("web.screenshot ");
+            push_expr(out, &shot.path, 0, false);
+            if let Some(selector) = &shot.selector {
+                out.push(' ');
+                push_expr(out, selector, 0, false);
+            }
+        }
+        StmtKind::WebEval(eval) => {
+            out.push_str("web.eval ");
+            push_expr(out, &eval.source, 0, false);
+            if let Some(into) = &eval.into {
+                push_into(out, into);
+            }
+        }
+        StmtKind::WebMove(mv) => {
+            out.push_str("web.move ");
+            push_expr(out, &mv.selector, 0, false);
+            if mv.human {
+                out.push_str(" human");
+            }
+            if let Some((Expr::Int { value: x, .. }, Expr::Int { value: y, .. })) = &mv.offset {
+                out.push_str(" offset=");
+                push_lit(out, &format!("{x},{y}"));
+            }
+        }
+        StmtKind::WebBringToFront => out.push_str("web.bring_to_front"),
         StmtKind::MouseClick(click) => push_mouse(out, click),
         StmtKind::KbType(typing) => {
             out.push_str("kb.type ");
@@ -311,6 +382,28 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
                 push_into(out, into);
             }
         }
+        StmtKind::WinClose { target } => {
+            out.push_str("win.close ");
+            push_expr(out, target, 0, false);
+        }
+        StmtKind::WinMinimize { target } => {
+            out.push_str("win.minimize ");
+            push_expr(out, target, 0, false);
+        }
+        StmtKind::WinGuard(guard) => {
+            out.push_str("win.guard ");
+            push_expr(out, &guard.target, 0, false);
+            if guard.mode != GuardMode::Refocus {
+                out.push_str(" mode=");
+                out.push_str(match guard.mode {
+                    GuardMode::Refocus => "refocus",
+                    GuardMode::Pause => "pause",
+                    GuardMode::Fail => "fail",
+                });
+            }
+            push_dur_opt(out, "timeout", guard.timeout, DEFAULT_GUARD);
+        }
+        StmtKind::WinGuardOff => out.push_str("win.guard off"),
         StmtKind::If { .. } | StmtKind::RepeatCount { .. } | StmtKind::RepeatWhile { .. } => {}
     }
 }

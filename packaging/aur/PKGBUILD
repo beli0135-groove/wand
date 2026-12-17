@@ -1,0 +1,27 @@
+# Maintainer: beli0135-groove
+# Source package for a later AUR submission. This file is not uploaded by the
+# repository, and it is not the binary package GitHub Releases attach.
+pkgname=wand
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Scripting language for Linux desktop and browser automation'
+arch=('x86_64')
+url='https://github.com/beli0135-groove/wand'
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon')
+makedepends=('cargo' 'pkgconf')
+optdepends=('chromium: web commands')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/beli0135-groove/wand/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/wand "$pkgdir/usr/bin/wand"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

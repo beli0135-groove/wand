@@ -13,13 +13,15 @@ pub struct DoctorReport {
     pub uinput: String,
     pub xtest: String,
     pub browser: String,
+    pub portal: String,
+    pub wlroots: String,
     pub hints: Vec<String>,
 }
 
 impl DoctorReport {
     pub fn text(&self) -> String {
         let mut out = format!(
-            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\n",
+            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\nportal    {portal}\nwlroots   {wlroots}\n",
             id = self.distro_id,
             family = self.family,
             session = self.session,
@@ -30,6 +32,8 @@ impl DoctorReport {
             uinput = self.uinput,
             xtest = self.xtest,
             browser = self.browser,
+            portal = self.portal,
+            wlroots = self.wlroots,
         );
         if !self.hints.is_empty() {
             out.push_str("\nInstall what is missing:\n");
@@ -65,6 +69,8 @@ pub fn diagnose(
             let name = match choice.kind {
                 BackendKind::Uinput => "uinput",
                 BackendKind::XTest => "xtest",
+                BackendKind::Portal => "portal",
+                BackendKind::Wlroots => "wlroots",
             };
             (name.to_owned(), true, choice.reason)
         }
@@ -104,6 +110,18 @@ pub fn diagnose(
         uinput: uinput.to_owned(),
         xtest: xtest.to_owned(),
         browser: browser_text,
+        portal: if snapshot.portal_pointer || snapshot.portal_keyboard {
+            "present"
+        } else {
+            "missing"
+        }
+        .to_owned(),
+        wlroots: if snapshot.wlroots_pointer && snapshot.wlroots_keyboard {
+            "present"
+        } else {
+            "missing"
+        }
+        .to_owned(),
         hints,
     }
 }
@@ -161,6 +179,11 @@ mod tests {
             current_desktop: Some("KDE".to_owned()),
             uinput_writable: uinput,
             xtest_available: true,
+            portal_pointer: false,
+            portal_keyboard: false,
+            portal_eis: false,
+            wlroots_pointer: false,
+            wlroots_keyboard: false,
         }
     }
 
@@ -190,6 +213,11 @@ mod tests {
                 current_desktop: Some("ubuntu:GNOME".to_owned()),
                 uinput_writable: false,
                 xtest_available: false,
+                portal_pointer: false,
+                portal_keyboard: false,
+                portal_eis: false,
+                wlroots_pointer: false,
+                wlroots_keyboard: false,
             },
             None,
         );

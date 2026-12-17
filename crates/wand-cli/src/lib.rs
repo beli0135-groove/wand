@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod doctor;
+mod emit;
 mod render;
 
 use std::fs;
@@ -16,7 +17,8 @@ use wand_ir::lower;
 use wand_runtime::{Env, execute};
 use wand_syntax::{expand_includes, format_source, parse};
 use wand_window::{
-    EwmhWindow, KwinWindow, MockWindow, WindowBackendKind, WindowSession, select_window_backend,
+    EwmhWindow, GnomeWindow, HyprlandWindow, KwinWindow, MockWindow, SwayWindow, WindowBackendKind,
+    WindowSession, select_window_backend,
 };
 
 pub use doctor::{DoctorReport, diagnose};
@@ -52,6 +54,13 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Write a standalone Python script.
+    Emit {
+        file: std::path::PathBuf,
+        /// Output path. Defaults to the script name with a `.py` suffix.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+    },
     /// Rewrite a script in the canonical layout.
     Fmt {
         file: std::path::PathBuf,
@@ -66,6 +75,8 @@ pub enum BackendArg {
     Auto,
     Uinput,
     Xtest,
+    Portal,
+    Wlroots,
 }
 
 pub fn dispatch(cli: Cli) -> Result<i32, String> {
@@ -92,6 +103,7 @@ pub fn dispatch(cli: Cli) -> Result<i32, String> {
             backend,
             dry_run,
         } => run_file(&file, backend, dry_run),
+        Command::Emit { file, output } => emit_file(&file, output.as_deref()),
         Command::Fmt { file, check } => format_file(&file, check),
     }
 }
@@ -102,6 +114,8 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
         BackendArg::Auto => None,
         BackendArg::Uinput => Some(BackendKind::Uinput),
         BackendArg::Xtest => Some(BackendKind::XTest),
+        BackendArg::Portal => Some(BackendKind::Portal),
+        BackendArg::Wlroots => Some(BackendKind::Wlroots),
     };
     let snapshot = SessionSnapshot::detect();
     let choice = if program.needs_desktop() && !dry_run {
@@ -127,6 +141,24 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
             }
             Some(BackendKind::XTest) => {
                 let mut desktop = XTestDesktop::connect().map_err(|err| err.message)?;
+                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+            }
+            Some(BackendKind::Portal) => {
+                let devices = wand_desktop::PortalDevices {
+                    pointer: snapshot.portal_pointer,
+                    keyboard: snapshot.portal_keyboard,
+                    eis: snapshot.portal_eis,
+                };
+                let mut desktop =
+                    wand_desktop::PortalDesktop::connect(&devices).map_err(|err| err.message)?;
+                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+            }
+            Some(BackendKind::Wlroots) => {
+                let mut desktop = wand_desktop::WlrootsDesktop::from_flags(
+                    snapshot.wlroots_pointer,
+                    snapshot.wlroots_keyboard,
+                )
+                .map_err(|err| err.message)?;
                 run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
             }
             None => return Err("internal: desktop backend was not chosen".to_owned()),
@@ -219,6 +251,42 @@ fn run_with_browser(
                     &mut windows,
                 ))
             }
+            WindowBackendKind::Gnome => {
+                let mut windows = GnomeWindow::connect();
+                block_on(execute(
+                    source,
+                    program,
+                    env,
+                    dry_run,
+                    desktop,
+                    browser,
+                    &mut windows,
+                ))
+            }
+            WindowBackendKind::Sway => {
+                let mut windows = SwayWindow::connect();
+                block_on(execute(
+                    source,
+                    program,
+                    env,
+                    dry_run,
+                    desktop,
+                    browser,
+                    &mut windows,
+                ))
+            }
+            WindowBackendKind::Hyprland => {
+                let mut windows = HyprlandWindow::connect();
+                block_on(execute(
+                    source,
+                    program,
+                    env,
+                    dry_run,
+                    desktop,
+                    browser,
+                    &mut windows,
+                ))
+            }
         }
     } else {
         let mut windows = MockWindow::default();
@@ -258,6 +326,17 @@ fn format_file(file: &Path, check: bool) -> Result<i32, String> {
     if formatted != source {
         fs::write(file, formatted).map_err(|err| format!("{}: {err}", file.display()))?;
     }
+    Ok(0)
+}
+
+fn emit_file(file: &Path, output: Option<&Path>) -> Result<i32, String> {
+    let (source, _) = load_checked(file)?;
+    let output = match output {
+        Some(path) => path.to_path_buf(),
+        None => file.with_extension("py"),
+    };
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_owned());
+    emit::write_python(&source, &desktop, &output)?;
     Ok(0)
 }
 
@@ -303,7 +382,29 @@ mod tests {
 
     #[test]
     fn unknown_backend_fails_to_parse() {
-        let result = Cli::try_parse_from(["wand", "run", "a.wand", "--backend", "portal"]);
+        let result = Cli::try_parse_from(["wand", "run", "a.wand", "--backend", "nope"]);
         assert!(result.is_err());
+        let portal = Cli::try_parse_from(["wand", "run", "a.wand", "--backend", "portal"]);
+        assert!(portal.is_ok());
+    }
+
+    #[test]
+    fn source_pkgbuild_compiles_and_the_release_pkgbuild_packages_a_binary() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = fs::read_to_string(root.join("packaging/aur/PKGBUILD")).unwrap();
+        let release = fs::read_to_string(root.join("packaging/arch/PKGBUILD")).unwrap();
+        assert!(source.contains("pkgname=wand"));
+        assert!(source.contains("depends=('libxkbcommon')"));
+        assert!(source.contains("optdepends=('chromium: web commands')"));
+        assert!(source.contains("cargo build --release --locked"));
+        assert!(release.contains("install -Dm755 wand"));
+        assert!(!release.contains("cargo build"));
+        assert_ne!(source, release);
+    }
+
+    #[test]
+    fn emit_reports_a_missing_file() {
+        let err = emit_file(Path::new("/no/such/wand-script.wand"), None).unwrap_err();
+        assert!(err.contains("wand-script.wand"));
     }
 }

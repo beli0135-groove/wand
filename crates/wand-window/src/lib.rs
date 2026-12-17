@@ -2,6 +2,7 @@
 
 mod error;
 mod ewmh;
+mod ipc;
 mod kwin;
 mod mock;
 
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 pub use error::WindowError;
 pub use ewmh::EwmhWindow;
+pub use ipc::{Fixture, GnomeWindow, HyprlandWindow, ProcessRunner, SwayWindow};
 pub use kwin::KwinWindow;
 pub use mock::{MockWindow, WindowCall};
 
@@ -31,6 +33,9 @@ pub enum WindowTarget {
 pub enum WindowBackendKind {
     Kwin,
     Ewmh,
+    Gnome,
+    Sway,
+    Hyprland,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +47,15 @@ pub struct WindowSession {
 
 pub fn select_window_backend(session: &WindowSession) -> Result<WindowBackendKind, WindowError> {
     let desktop = session.desktop.to_ascii_lowercase();
-    if session.wayland && desktop.split(':').any(|part| part == "kde") {
+    let named = |needle: &str| desktop.split(':').any(|part| part == needle);
+    if session.wayland && named("kde") {
         Ok(WindowBackendKind::Kwin)
+    } else if session.wayland && named("gnome") {
+        Ok(WindowBackendKind::Gnome)
+    } else if named("sway") {
+        Ok(WindowBackendKind::Sway)
+    } else if named("hyprland") {
+        Ok(WindowBackendKind::Hyprland)
     } else if session.x11 && !session.wayland {
         Ok(WindowBackendKind::Ewmh)
     } else {
@@ -88,6 +100,10 @@ pub trait WindowControl {
     fn active(&mut self) -> impl Future<Output = Result<WindowInfo, WindowError>>;
 
     fn list(&mut self) -> impl Future<Output = Result<Vec<WindowInfo>, WindowError>>;
+
+    fn close(&mut self, target: &WindowTarget) -> impl Future<Output = Result<(), WindowError>>;
+
+    fn minimize(&mut self, target: &WindowTarget) -> impl Future<Output = Result<(), WindowError>>;
 }
 
 #[cfg(test)]
@@ -110,12 +126,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(kind, WindowBackendKind::Ewmh);
-        let err = select_window_backend(&WindowSession {
+        let kind = select_window_backend(&WindowSession {
             wayland: true,
             x11: false,
             desktop: "GNOME".to_owned(),
         })
-        .unwrap_err();
-        assert!(err.message.contains("not available"));
+        .unwrap();
+        assert_eq!(kind, WindowBackendKind::Gnome);
+        let kind = select_window_backend(&WindowSession {
+            wayland: true,
+            x11: false,
+            desktop: "sway".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(kind, WindowBackendKind::Sway);
+        let kind = select_window_backend(&WindowSession {
+            wayland: true,
+            x11: false,
+            desktop: "Hyprland".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(kind, WindowBackendKind::Hyprland);
     }
 }

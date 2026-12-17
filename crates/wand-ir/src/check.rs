@@ -6,8 +6,9 @@ use wand_syntax::{BinOp, Expr as AstExpr, Part as AstPart, Script, Stmt, StmtKin
 use crate::Span;
 use crate::error::CheckError;
 use crate::op::{
-    CodeExpr, Expr, KbType, MouseClick, MouseMove, Op, OpKind, Part, Program, WebClick, WebFill,
-    WebGoto, WebOpen, WebRead, WebSelect, WebWait,
+    CodeExpr, Expr, KbType, MouseClick, MouseDrag, MouseMove, MouseScroll, Op, OpKind, Part,
+    Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead,
+    WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,11 +118,68 @@ fn lower_stmt(
             by: select.by,
             timeout: select.timeout,
         }),
+        StmtKind::WebType(typed) => OpKind::WebType(WebType {
+            selector: text_expr(&typed.selector, env)?,
+            text: text_expr(&typed.text, env)?,
+            delay: typed.delay,
+        }),
+        StmtKind::WebPress(press) => {
+            if press.key.contains('+') {
+                parse_chord(&press.key)
+                    .map_err(|err| CheckError::new(stmt.span.clone(), err.message))?;
+            } else {
+                parse_key(&press.key)
+                    .map_err(|err| CheckError::new(stmt.span.clone(), err.message))?;
+            }
+            OpKind::WebPress(WebPress {
+                key: press.key.clone(),
+                selector: optional_text(press.selector.as_ref(), env)?,
+            })
+        }
+        StmtKind::WebScreenshot(shot) => OpKind::WebScreenshot(WebScreenshot {
+            path: text_expr(&shot.path, env)?,
+            selector: optional_text(shot.selector.as_ref(), env)?,
+        }),
+        StmtKind::WebEval(eval) => {
+            if let Some(name) = &eval.into {
+                env.insert(name.clone(), Ty::Str);
+            }
+            OpKind::WebEval(WebEval {
+                source: text_expr(&eval.source, env)?,
+                into: eval.into.clone(),
+            })
+        }
+        StmtKind::WebMove(mv) => OpKind::WebMove(WebMove {
+            selector: text_expr(&mv.selector, env)?,
+            human: mv.human,
+            offset: match &mv.offset {
+                Some((x, y)) => Some((number_expr(x, env)?, number_expr(y, env)?)),
+                None => None,
+            },
+        }),
+        StmtKind::WebBringToFront => OpKind::WebBringToFront,
         StmtKind::MouseMove(mv) => OpKind::MouseMove(MouseMove {
             x: number_expr(&mv.x, env)?,
             y: number_expr(&mv.y, env)?,
             relative: mv.relative,
+            human: mv.human,
             dur: mv.dur,
+        }),
+        StmtKind::MouseDrag(drag) => OpKind::MouseDrag(MouseDrag {
+            x1: number_expr(&drag.x1, env)?,
+            y1: number_expr(&drag.y1, env)?,
+            x2: number_expr(&drag.x2, env)?,
+            y2: number_expr(&drag.y2, env)?,
+            dur: drag.dur,
+            human: drag.human,
+        }),
+        StmtKind::MouseScroll(scroll) => OpKind::MouseScroll(MouseScroll {
+            dy: number_expr(&scroll.dy, env)?,
+            dx: scroll
+                .dx
+                .as_ref()
+                .map(|dx| number_expr(dx, env))
+                .transpose()?,
         }),
         StmtKind::MouseClick(click) => OpKind::MouseClick(MouseClick {
             at: match &click.at {
@@ -310,7 +368,43 @@ fn lower_stmt(
             }
             OpKind::WinList { into: into.clone() }
         }
+        StmtKind::WinClose { target } => {
+            expect_window(target, env)?;
+            OpKind::WinClose {
+                target: lower_expr(target)?,
+            }
+        }
+        StmtKind::WinMinimize { target } => {
+            expect_window(target, env)?;
+            OpKind::WinMinimize {
+                target: lower_expr(target)?,
+            }
+        }
+        StmtKind::WinGuard(guard) => {
+            expect_window(&guard.target, env)?;
+            OpKind::WinGuard(WinGuard {
+                target: lower_expr(&guard.target)?,
+                mode: match guard.mode {
+                    wand_syntax::GuardMode::Refocus => crate::GuardMode::Refocus,
+                    wand_syntax::GuardMode::Pause => crate::GuardMode::Pause,
+                    wand_syntax::GuardMode::Fail => crate::GuardMode::Fail,
+                },
+                timeout: guard.timeout,
+            })
+        }
+        StmtKind::WinGuardOff => OpKind::WinGuardOff,
     })
+}
+
+fn expect_window(target: &AstExpr, env: &mut HashMap<String, Ty>) -> Result<(), CheckError> {
+    let ty = expr_ty(target, env)?;
+    if !matches!(ty, Ty::Str | Ty::Map | Ty::Any) {
+        return Err(CheckError::new(
+            target.span(),
+            "window target must be a title or a window",
+        ));
+    }
+    Ok(())
 }
 
 fn merge_envs(

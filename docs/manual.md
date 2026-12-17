@@ -17,12 +17,14 @@ wand doctor
 
 - [Installation](#installation)
   - [Install from source](#install-from-source)
+  - [install.sh](#installsh)
 - [Removing wand](#removing-wand)
 - [Dependencies](#dependencies)
   - [To run a package](#to-run-a-package)
   - [To compile](#to-compile)
 - [Compiling](#compiling)
 - [Packages and release infrastructure](#packages-and-release-infrastructure)
+- [Submitting packages](#submitting-packages)
 - [General usage](#general-usage)
 - [The language](#the-language)
   - [Values](#values)
@@ -41,7 +43,15 @@ wand doctor
   - [web.wait_for](#web-wait-for)
   - [web.read](#web-read)
   - [web.select](#web-select)
+  - [web.type](#web-type)
+  - [web.press](#web-press)
+  - [web.screenshot](#web-screenshot)
+  - [web.eval](#web-eval)
+  - [web.move](#web-move)
+  - [web.bring_to_front](#web-bring-to-front)
   - [mouse.move](#mouse-move)
+  - [mouse.drag](#mouse-drag)
+  - [mouse.scroll](#mouse-scroll)
   - [mouse.click](#mouse-click)
   - [mouse.double_click](#mouse-double-click)
   - [mouse.right_click](#mouse-right-click)
@@ -56,6 +66,9 @@ wand doctor
   - [win.wait](#win-wait)
   - [win.active](#win-active)
   - [win.list](#win-list)
+  - [win.close](#win-close)
+  - [win.minimize](#win-minimize)
+  - [win.guard](#win-guard)
 - [A short script](#a-short-script)
 - [License](#license)
 
@@ -101,6 +114,20 @@ Copy `target/release/wand` onto `PATH`, for example `~/.local/bin`:
 ```sh
 install -Dm755 target/release/wand ~/.local/bin/wand
 ```
+
+<a id="installsh"></a>
+### install.sh
+
+From a clone, `sh install.sh` asks before every `sudo` dependency install and finishes with `cargo build --release --locked`.
+
+```sh
+sh install.sh
+sh install.sh --dry-run
+sh install.sh --yes
+sh install.sh --extras
+```
+
+`--dry-run` prints the plan and changes nothing. `--yes` accepts every prompt. `--extras` asks separately for Chromium, `wl-clipboard`, `xclip`, and a uinput udev rule. Declining one extra does not cancel the others. Declining a required package stops before the compile and names that package. The uinput rule, only after a yes, writes `KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"` to `/etc/udev/rules.d/70-wand-uinput.rules` and reloads udev. It does not add the user to the `input` group. An unknown distro or an unknown flag exits without installing anything. When `cargo` is missing, rustup is its own question. Declining it skips the compile.
 
 ## Removing wand
 
@@ -218,6 +245,8 @@ Run the Debian and RPM commands in those distributions. On Arch, `cargo deb` and
 
 `dist/` is gitignored.
 
+`packaging/aur/PKGBUILD` is a separate source package. Its `build()` runs `cargo build --release --locked`. `libxkbcommon` is required and Chromium is optional. GitHub Releases keep uploading the binary package from `packaging/arch/PKGBUILD`, which archives the binary `build-release.sh` staged beside that file.
+
 The workspace crates are:
 
 | Crate | Role |
@@ -225,16 +254,28 @@ The workspace crates are:
 | `wand-syntax` | Parser, includes, formatter |
 | `wand-ir` | Type check and owned operations |
 | `wand-runtime` | Interpreter |
-| `wand-desktop` | Session probe, uinput, XTEST, key names |
+| `wand-desktop` | Session probe, uinput, XTEST, optional portal and wlroots input, key names |
 | `wand-browser` | Chromium over the DevTools protocol |
-| `wand-window` | KWin on KDE Wayland, EWMH on X11 |
+| `wand-window` | KWin on KDE Wayland, GNOME Window Calls, Sway, Hyprland, EWMH on X11 |
 | `wand-cli` | The `wand` binary |
+
+## Submitting packages
+
+This repository does not upload packages and does not create maintainer accounts.
+
+- AUR: the maintainer builds `packaging/aur/PKGBUILD` with `makepkg` and pushes the PKGBUILD to the AUR.
+- Debian: upload the source package to mentors.debian.net.
+- Fedora: open a package review in Bugzilla.
+- openSUSE: build and publish through the Open Build Service.
+
+Those uploads are not done by this repository.
 
 ## General usage
 
 ```sh
 wand check FILE
-wand run FILE [--backend auto|uinput|xtest] [--dry-run]
+wand run FILE [--backend auto|uinput|xtest|portal|wlroots] [--dry-run]
+wand emit FILE [-o PATH]
 wand fmt FILE [--check]
 wand doctor [--json]
 ```
@@ -252,6 +293,12 @@ wand doctor [--json]
 | `auto` | Wayland with a writable `/dev/uinput` uses uinput. X11 with XTEST uses XTEST. X11 without XTEST uses uinput when that device is writable. |
 | `uinput` | Require a writable `/dev/uinput`. |
 | `xtest` | Require an X11 session with XTEST. Refused on Wayland, because XTEST there only reaches XWayland clients. |
+| `portal` | Use an xdg-desktop-portal RemoteDesktop session. EIS is preferred when the session offers it. A session with neither a pointer nor a keyboard is an error. `cargo test` does not open a session, so it does not raise the consent dialog. A live check runs only with `WAND_PORTAL=1`. |
+| `wlroots` | Bind `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1` when the registry has them. A registry without those globals is an error. A live check runs only with `WAND_WLROOTS=1`. |
+
+`auto` stays on uinput for a KDE Wayland session with a writable `/dev/uinput`. It does not switch to wlroots, including when those globals are absent. `wand doctor` reports whether the portal and the wlroots globals are present. A missing portal or missing wlroots globals is not an install failure.
+
+`wand emit FILE` type-checks the script and writes one Python file. `-o PATH` sets the output. The default path replaces the script extension with `.py`. Playwright covers `web.*`. Desktop and window helpers are emitted only when the script uses them. A `secret` fill reads the environment. `human` moves become a short stepped path. Window helpers follow the same desktop choice as `win.*`: `kdotool`, `gdbus`, `swaymsg`, `hyprctl`, or `wmctrl`. `cargo test` does not install or run Playwright.
 
 `fmt` rewrites the file in place: two-space indents, spaces around `=` and operators, and default options omitted. `wand fmt FILE --check` exits `1` and writes nothing when the file would change. A script that does not parse is left untouched.
 
@@ -455,6 +502,65 @@ web.select SELECTOR VALUE by=value timeout=10s
 
 Choose an `<option>` in a `<select>`. `by=value` matches the option value. `by=label` matches the option label. The default is `value`.
 
+<a id="web-type"></a>
+### web.type
+
+```
+web.type SELECTOR TEXT
+web.type SELECTOR TEXT delay=50ms
+```
+
+Focus the element and send the text one character at a time. The default delay is 50 milliseconds. `web.*` does not consult `win.guard`. The command fails when no page is open.
+
+<a id="web-press"></a>
+### web.press
+
+```
+web.press KEY
+web.press KEY SELECTOR
+```
+
+Press one key or a chord, on the selector or on the focused element. An unknown key is an error. The command fails when no page is open.
+
+<a id="web-screenshot"></a>
+### web.screenshot
+
+```
+web.screenshot PATH
+web.screenshot PATH SELECTOR
+```
+
+Write a PNG of the page, or of one element. The parent directory is created when it can be. A parent that cannot be created fails the command and names that directory. The command fails when no page is open.
+
+<a id="web-eval"></a>
+### web.eval
+
+```
+web.eval JAVASCRIPT
+web.eval JAVASCRIPT into $name
+```
+
+Run JavaScript. With `into`, `$name` stores the string result. The command fails when no page is open.
+
+<a id="web-move"></a>
+### web.move
+
+```
+web.move SELECTOR
+web.move SELECTOR human offset=0,0
+```
+
+Scroll the element into view and move the in-page pointer. `human` samples a short curve from the current point to the target. `offset` is `x,y` added to that point. A bad offset is an error. The command fails when no page is open.
+
+<a id="web-bring-to-front"></a>
+### web.bring_to_front
+
+```
+web.bring_to_front
+```
+
+Bring the automated page to the front through the DevTools protocol. The command fails when no page is open.
+
 <a id="mouse-move"></a>
 ### mouse.move
 
@@ -463,7 +569,27 @@ mouse.move X Y
 mouse.move X Y rel dur=300ms
 ```
 
-Move the pointer. `X` and `Y` are integers, or integer variables. Without `rel`, they are screen coordinates. With `rel`, they are a delta from the current position. The default duration is 300 milliseconds. The pointer moves immediately, then the command waits for that duration. It does not travel through the points in between. With uinput, absolute coordinates are clamped to the screen.
+Move the pointer. `X` and `Y` are integers, or integer variables. Without `rel`, they are screen coordinates. With `rel`, they are a delta from the current position. The default duration is 300 milliseconds. `human` emits intermediate positions along a short curve. Absolute moves can do this. A relative `human` move on Wayland stays a single relative event plus the duration pause, because the compositor does not report the pointer position. With uinput, absolute coordinates are clamped to the screen.
+
+<a id="mouse-drag"></a>
+### mouse.drag
+
+```
+mouse.drag X1 Y1 X2 Y2
+mouse.drag X1 Y1 X2 Y2 dur=500ms human
+```
+
+Press the left button, move in steps from the first corner to the second, and release. The default duration is 500 milliseconds. `human` uses the same curve as `mouse.move`. One corner is an error.
+
+<a id="mouse-scroll"></a>
+### mouse.scroll
+
+```
+mouse.scroll DY
+mouse.scroll DY DX
+```
+
+Scroll. Positive `DY` is down. `DX` is optional. A scroll with no amount is an error.
 
 <a id="mouse-click"></a>
 ### mouse.click
@@ -504,7 +630,7 @@ kb.type TEXT
 kb.type TEXT delay=12ms
 ```
 
-Type text through the keyboard, using the current layout. Shift is held for characters that need it. The default delay between characters is 12 milliseconds. A character the layout cannot produce fails the script.
+Type text through the keyboard, using the current layout. Shift is held for characters that need it. The default delay between characters is 12 milliseconds. ASCII characters stay on the key path. A character the layout cannot produce is pasted: `wl-copy` then `ctrl+v` on Wayland, `xclip` then `ctrl+v` on X11. The previous clipboard text is saved and restored. A missing clipboard tool fails that character and names the tool. A failed restore names that failure.
 
 <a id="kb-key"></a>
 ### kb.key
@@ -604,6 +730,37 @@ win.list into $name
 ```
 
 List windows. With `into`, `$name` is a list of window maps. Without `into`, the list is only visible in `--dry-run` output.
+
+<a id="win-close"></a>
+### win.close
+
+```
+win.close TARGET
+```
+
+Close a window. `TARGET` is a title or a window map from `win.find`.
+
+<a id="win-minimize"></a>
+### win.minimize
+
+```
+win.minimize TARGET
+```
+
+Minimize a window. Sway moves it to the scratchpad. Hyprland moves it to the special workspace `minimized`.
+
+<a id="win-guard"></a>
+### win.guard
+
+```
+win.guard TARGET
+win.guard TARGET mode=refocus timeout=30s
+win.guard off
+```
+
+Remember a window and check it before `mouse.*` and `kb.*`. `web.*` is not checked. `mode=refocus` activates the target again. `mode=fail` stops the script. `mode=pause` polls until the target is focused or the timeout fires. The default mode is `refocus` and the default timeout is 30 seconds. `win.guard off` clears the check. An unknown mode is an error.
+
+KDE Wayland uses KWin. GNOME Wayland uses the Window Calls extension over the session bus (`List`, `Activate`, `Close`, `Minimize`). `org.gnome.Shell.Eval` is not used. A missing extension is an error that names the extension. Sway reads `swaymsg -t get_tree` and focuses by `con_id`. Hyprland reads `hyprctl clients -j` and `hyprctl activewindow -j`, and focuses by address. Other X11 sessions use EWMH.
 
 On `--dry-run`, window commands do not query the desktop. They use a placeholder titled `<dry-run>`.
 

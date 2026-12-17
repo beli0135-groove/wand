@@ -26,11 +26,17 @@ Desktop input still needs a writable `/dev/uinput`. `web.*` still needs Chromium
 
 ### Build and install from source
 
-This needs a Rust 1.99 toolchain and `libxkbcommon`.
+From a clone, `sh install.sh` asks before each `sudo` dependency install and ends with `cargo build --release --locked`.
 
 ```bash
 git clone https://github.com/beli0135-groove/wand.git
 cd wand
+sh install.sh
+```
+
+The same compile without the installer:
+
+```bash
 cargo build --release --locked
 ```
 
@@ -38,7 +44,7 @@ Copy `target/release/wand` onto `PATH`.
 
 ## Additional resources
 
-The manual is [docs/manual.md](docs/manual.md). It covers install and removal, compiling, dependencies, the release packages, and every command.
+The manual is [docs/manual.md](docs/manual.md). It covers install and removal, compiling, dependencies, the release packages, `install.sh`, `wand emit`, and every command.
 
 ## A demo script
 
@@ -55,6 +61,8 @@ save.text "hello.txt" "hi $name"
 ```bash
 wand check hello.wand
 wand run hello.wand
+wand emit hello.wand
+wand fmt hello.wand
 ```
 
 ## Licensing

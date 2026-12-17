@@ -1,22 +1,30 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod clipboard;
+mod curve;
 mod error;
 mod keys;
 mod layout;
 mod mock;
+mod portal;
 mod probe;
 mod uinput;
+mod wlroots;
 mod xtest;
 
+pub use clipboard::MemoryClipboard;
+pub use curve::{sample_curve, sample_line};
 pub use error::DesktopError;
 pub use evdev::KeyCode;
 pub use keys::{parse_chord, parse_key};
 pub use mock::{DesktopCall, MockDesktop};
+pub use portal::{PortalDesktop, PortalDevices, PortalTransport, select_portal_transport};
 pub use probe::{
     BackendChoice, BackendKind, SessionKind, SessionSnapshot, select_backend, uinput_hint,
     uinput_is_writable,
 };
 pub use uinput::UinputDesktop;
+pub use wlroots::{WlrootsDesktop, WlrootsGlobals, classify_globals};
 pub use xtest::XTestDesktop;
 
 use std::future::Future;
@@ -50,6 +58,12 @@ pub trait DesktopInput {
     fn key(&mut self, key: KeyCode) -> impl Future<Output = Result<(), DesktopError>>;
 
     fn hotkey(&mut self, keys: &[KeyCode]) -> impl Future<Output = Result<(), DesktopError>>;
+
+    fn press(&mut self, button: Button) -> impl Future<Output = Result<(), DesktopError>>;
+
+    fn release(&mut self, button: Button) -> impl Future<Output = Result<(), DesktopError>>;
+
+    fn scroll(&mut self, dy: i32, dx: i32) -> impl Future<Output = Result<(), DesktopError>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

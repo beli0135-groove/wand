@@ -83,4 +83,44 @@ pub trait Browser {
         by: SelectBy,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), BrowserError>>;
+    fn type_text(
+        &mut self,
+        selector: &str,
+        text: &str,
+        delay: Duration,
+    ) -> impl Future<Output = Result<(), BrowserError>>;
+    fn press(
+        &mut self,
+        key: &str,
+        selector: Option<&str>,
+    ) -> impl Future<Output = Result<(), BrowserError>>;
+    fn screenshot(
+        &mut self,
+        path: &str,
+        selector: Option<&str>,
+    ) -> impl Future<Output = Result<(), BrowserError>>;
+    fn eval(&mut self, source: &str) -> impl Future<Output = Result<String, BrowserError>>;
+    fn move_to(
+        &mut self,
+        selector: &str,
+        human: bool,
+        offset: Option<(i32, i32)>,
+    ) -> impl Future<Output = Result<(), BrowserError>>;
+    fn bring_to_front(&mut self) -> impl Future<Output = Result<(), BrowserError>>;
+}
+
+pub fn prepare_screenshot(path: &str) -> Result<(), BrowserError> {
+    let path = std::path::Path::new(path);
+    if let Some(parent) = path.parent() {
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(parent).map_err(|err| {
+            BrowserError::new(format!(
+                "could not create screenshot directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
