@@ -1,0 +1,337 @@
+use crate::Span;
+
+/// A duration that has already been converted to milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationMs(u64);
+
+impl DurationMs {
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadWait {
+    Load,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementState {
+    Visible,
+    Hidden,
+    Attached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectBy {
+    Value,
+    Label,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Lit(String),
+    Var { span: Span, name: String },
+    Env { span: Span, name: String },
+    Group(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    String {
+        span: Span,
+        parts: Vec<Part>,
+    },
+    Int {
+        span: Span,
+        value: i64,
+    },
+    Bool {
+        span: Span,
+        value: bool,
+    },
+    Var {
+        span: Span,
+        name: String,
+    },
+    Env {
+        span: Span,
+        name: String,
+    },
+    List {
+        span: Span,
+        items: Vec<Expr>,
+    },
+    Map {
+        span: Span,
+        entries: Vec<(String, Expr)>,
+    },
+    Now {
+        span: Span,
+    },
+    Field {
+        span: Span,
+        base: Box<Expr>,
+        field: String,
+    },
+    Unary {
+        span: Span,
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        span: Span,
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::String { span, .. }
+            | Self::Int { span, .. }
+            | Self::Bool { span, .. }
+            | Self::Var { span, .. }
+            | Self::Env { span, .. }
+            | Self::List { span, .. }
+            | Self::Map { span, .. }
+            | Self::Now { span }
+            | Self::Field { span, .. }
+            | Self::Unary { span, .. }
+            | Self::Binary { span, .. } => span.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeExpr {
+    Lit(i32),
+    Var { span: Span, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebOpen {
+    pub browser: String,
+    pub headless: bool,
+    pub profile: Option<Expr>,
+    pub attach: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebGoto {
+    pub url: Expr,
+    pub wait: LoadWait,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebClick {
+    pub selector: Expr,
+    pub button: Button,
+    pub count: u8,
+    pub timeout: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebFill {
+    pub selector: Expr,
+    pub text: Expr,
+    pub secret: bool,
+    pub timeout: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebWait {
+    pub selector: Expr,
+    pub state: ElementState,
+    pub timeout: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebRead {
+    pub selector: Expr,
+    pub attr: Option<String>,
+    pub into: String,
+    pub timeout: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSelect {
+    pub selector: Expr,
+    pub value: Expr,
+    pub by: SelectBy,
+    pub timeout: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseMove {
+    pub x: Expr,
+    pub y: Expr,
+    pub relative: bool,
+    pub dur: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseClick {
+    pub at: Option<(Expr, Expr)>,
+    pub button: Button,
+    pub count: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbType {
+    pub text: Expr,
+    pub delay: DurationMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StmtKind {
+    Assign {
+        name: String,
+        expr: Expr,
+    },
+    Sleep {
+        dur: DurationMs,
+    },
+    Log {
+        expr: Expr,
+    },
+    Exit {
+        code: CodeExpr,
+    },
+    WebOpen(WebOpen),
+    WebClose,
+    WebGoto(WebGoto),
+    WebClick(WebClick),
+    WebFill(WebFill),
+    WebWait(WebWait),
+    WebRead(WebRead),
+    WebSelect(WebSelect),
+    MouseMove(MouseMove),
+    MouseClick(MouseClick),
+    KbType(KbType),
+    KbKey {
+        key: String,
+    },
+    KbHotkey {
+        combo: String,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        else_leading: Vec<String>,
+        else_trailing: Option<String>,
+        end_leading: Vec<String>,
+        end_trailing: Option<String>,
+    },
+    RepeatCount {
+        count: Expr,
+        index: Option<String>,
+        body: Vec<Stmt>,
+        end_leading: Vec<String>,
+        end_trailing: Option<String>,
+    },
+    RepeatWhile {
+        cond: Expr,
+        body: Vec<Stmt>,
+        end_leading: Vec<String>,
+        end_trailing: Option<String>,
+    },
+    Break,
+    Include {
+        path: String,
+    },
+    Assert {
+        cond: Expr,
+        message: Option<Expr>,
+    },
+    SaveText {
+        path: Expr,
+        text: Expr,
+        append: bool,
+    },
+    SaveCsv {
+        path: Expr,
+        row: Expr,
+        header: Option<Expr>,
+        append: bool,
+    },
+    SaveJson {
+        path: Expr,
+        value: Expr,
+        append: bool,
+    },
+    WinFind {
+        title: Expr,
+        class: Option<Expr>,
+        pid: Option<Expr>,
+        into: String,
+    },
+    WinActivate {
+        target: Expr,
+        timeout: DurationMs,
+    },
+    WinWait {
+        title: Expr,
+        class: Option<Expr>,
+        timeout: DurationMs,
+        into: Option<String>,
+    },
+    WinActive {
+        into: String,
+    },
+    WinList {
+        into: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stmt {
+    pub span: Span,
+    pub leading: Vec<String>,
+    pub trailing: Option<String>,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    pub stmts: Vec<Stmt>,
+    /// Comment and blank lines after the last statement.
+    pub trailing: Vec<String>,
+}

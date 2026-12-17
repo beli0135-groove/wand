@@ -1,2 +1,66 @@
-# wand
-An automation scripting language for Linux desktops and browsers
+# Wand
+
+## Description
+
+Wand is a scripting language for Linux desktop and browser automation. A script can branch, repeat, write files, drive Chromium, and move the pointer and the keyboard.
+
+## Installation
+
+Prebuilt packages are attached to [GitHub Releases](https://github.com/beli0135-groove/wand/releases) after the first `v*` tag. Download the asset for your distribution, then install it:
+
+```sh
+# Debian, Ubuntu, Mint
+sudo apt install ./wand_*.deb
+
+# Fedora, RHEL
+sudo dnf install ./wand-*.fc.x86_64.rpm
+
+# openSUSE
+sudo zypper install ./wand-*.suse.x86_64.rpm
+
+# Arch, CachyOS, Manjaro
+sudo pacman -U ./wand-*.pkg.tar.zst
+```
+
+Desktop input still needs a writable `/dev/uinput`. `web.*` still needs Chromium.
+
+### Build and install from source
+
+This needs a Rust 1.99 toolchain and `libxkbcommon`.
+
+```bash
+git clone https://github.com/beli0135-groove/wand.git
+cd wand
+cargo build --release --locked
+```
+
+Copy `target/release/wand` onto `PATH`.
+
+## Additional resources
+
+The manual is [docs/manual.md](docs/manual.md). It covers install and removal, compiling, dependencies, the release packages, and every command.
+
+## A demo script
+
+Save this as `hello.wand`. It does not open a browser or a window. `save.text` writes `hello.txt` in the current directory.
+
+```
+$name = "Ada"
+if $name != ""
+  log "hi $name"
+end
+save.text "hello.txt" "hi $name"
+```
+
+```bash
+wand check hello.wand
+wand run hello.wand
+```
+
+## Licensing
+
+wand is free software under [GPL-3.0-or-later](LICENSE). A later version of the GPL can be used as well. The program stays under the GPL terms and cannot be closed off.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).

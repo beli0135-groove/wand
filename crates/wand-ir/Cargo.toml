@@ -1,0 +1,14 @@
+[package]
+name = "wand-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+wand-desktop = { path = "../wand-desktop" }
+wand-syntax = { path = "../wand-syntax" }
+
+[lints]
+workspace = true

@@ -1,0 +1,711 @@
+use crate::Script;
+use crate::ast::{
+    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, LoadWait, MouseClick, Part, SelectBy,
+    Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect, WebWait,
+};
+use crate::error::SyntaxError;
+use crate::parser::parse;
+
+const DEFAULT_TIMEOUT: DurationMs = DurationMs::from_millis(10_000);
+const DEFAULT_ACTIVATE: DurationMs = DurationMs::from_millis(2_000);
+const DEFAULT_MOVE: DurationMs = DurationMs::from_millis(300);
+const DEFAULT_TYPE_DELAY: DurationMs = DurationMs::from_millis(12);
+
+pub fn format_source(source: &str) -> Result<String, Vec<SyntaxError>> {
+    Ok(format_script(&parse(source)?))
+}
+
+pub fn format_script(script: &Script) -> String {
+    let mut out = String::new();
+    for stmt in &script.stmts {
+        push_stmt(&mut out, stmt, 0);
+    }
+    for line in &script.trailing {
+        push_comment(&mut out, line, 0);
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn push_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
+    for line in &stmt.leading {
+        push_comment(out, line, indent);
+    }
+    match &stmt.kind {
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+            else_leading,
+            else_trailing,
+            end_leading,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("if ");
+            push_expr(out, cond, 0, false);
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in then_body {
+                push_stmt(out, child, indent + 1);
+            }
+            let has_else =
+                !else_body.is_empty() || !else_leading.is_empty() || else_trailing.is_some();
+            if has_else {
+                for line in else_leading {
+                    push_comment(out, line, indent);
+                }
+                push_indent(out, indent);
+                out.push_str("else");
+                push_trailing(out, else_trailing);
+                out.push('\n');
+                for child in else_body {
+                    push_stmt(out, child, indent + 1);
+                }
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
+        StmtKind::RepeatCount {
+            count,
+            index,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("repeat ");
+            push_expr(out, count, 0, false);
+            if let Some(name) = index {
+                out.push_str(" as $");
+                out.push_str(name);
+            }
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in body {
+                push_stmt(out, child, indent + 1);
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
+        StmtKind::RepeatWhile {
+            cond,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("repeat while ");
+            push_expr(out, cond, 0, false);
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in body {
+                push_stmt(out, child, indent + 1);
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
+        other => {
+            push_indent(out, indent);
+            push_simple(out, other);
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+        }
+    }
+}
+
+fn push_end(out: &mut String, indent: usize, leading: &[String], trailing: &Option<String>) {
+    for line in leading {
+        push_comment(out, line, indent);
+    }
+    push_indent(out, indent);
+    out.push_str("end");
+    push_trailing(out, trailing);
+    out.push('\n');
+}
+
+fn push_comment(out: &mut String, line: &str, indent: usize) {
+    if line.is_empty() {
+        out.push('\n');
+        return;
+    }
+    push_indent(out, indent);
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn push_trailing(out: &mut String, comment: &Option<String>) {
+    if let Some(comment) = comment {
+        out.push(' ');
+        out.push_str(comment);
+    }
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+}
+
+fn push_simple(out: &mut String, kind: &StmtKind) {
+    match kind {
+        StmtKind::Assign { name, expr } => {
+            out.push('$');
+            out.push_str(name);
+            out.push_str(" = ");
+            push_expr(out, expr, 0, false);
+        }
+        StmtKind::Sleep { dur } => {
+            out.push_str("sleep ");
+            push_dur(out, *dur);
+        }
+        StmtKind::Log { expr } => {
+            out.push_str("log ");
+            push_expr(out, expr, 0, false);
+        }
+        StmtKind::Exit { code } => {
+            out.push_str("exit");
+            match code {
+                CodeExpr::Lit(0) => {}
+                CodeExpr::Lit(value) => {
+                    out.push(' ');
+                    out.push_str(&value.to_string());
+                }
+                CodeExpr::Var { name, .. } => {
+                    out.push_str(" $");
+                    out.push_str(name);
+                }
+            }
+        }
+        StmtKind::WebOpen(open) => push_open(out, open),
+        StmtKind::WebClose => out.push_str("web.close"),
+        StmtKind::WebGoto(goto) => push_goto(out, goto),
+        StmtKind::WebClick(click) => push_click(out, click),
+        StmtKind::WebFill(fill) => push_fill(out, fill),
+        StmtKind::WebWait(wait) => push_wait(out, wait),
+        StmtKind::WebRead(read) => push_read(out, read),
+        StmtKind::WebSelect(select) => push_select(out, select),
+        StmtKind::MouseMove(move_) => {
+            out.push_str("mouse.move ");
+            push_expr(out, &move_.x, 0, false);
+            out.push(' ');
+            push_expr(out, &move_.y, 0, false);
+            push_dur_opt(out, "dur", move_.dur, DEFAULT_MOVE);
+            if move_.relative {
+                out.push_str(" rel");
+            }
+        }
+        StmtKind::MouseClick(click) => push_mouse(out, click),
+        StmtKind::KbType(typing) => {
+            out.push_str("kb.type ");
+            push_expr(out, &typing.text, 0, false);
+            push_dur_opt(out, "delay", typing.delay, DEFAULT_TYPE_DELAY);
+        }
+        StmtKind::KbKey { key } => {
+            out.push_str("kb.key ");
+            push_word(out, key);
+        }
+        StmtKind::KbHotkey { combo } => {
+            out.push_str("kb.hotkey ");
+            push_word(out, combo);
+        }
+        StmtKind::Break => out.push_str("break"),
+        StmtKind::Include { path } => {
+            out.push_str("include ");
+            push_lit(out, path);
+        }
+        StmtKind::Assert { cond, message } => {
+            out.push_str("assert ");
+            push_expr(out, cond, 0, false);
+            if let Some(message) = message {
+                out.push(' ');
+                push_expr(out, message, 0, false);
+            }
+        }
+        StmtKind::SaveText { path, text, append } => {
+            out.push_str("save.text ");
+            push_expr(out, path, 0, false);
+            out.push(' ');
+            push_expr(out, text, 0, false);
+            if *append {
+                out.push_str(" append");
+            }
+        }
+        StmtKind::SaveCsv {
+            path,
+            row,
+            header,
+            append,
+        } => {
+            out.push_str("save.csv ");
+            push_expr(out, path, 0, false);
+            out.push(' ');
+            push_expr(out, row, 0, false);
+            if let Some(header) = header {
+                out.push_str(" header=");
+                push_expr(out, header, 0, false);
+            }
+            if *append {
+                out.push_str(" append");
+            }
+        }
+        StmtKind::SaveJson {
+            path,
+            value,
+            append,
+        } => {
+            out.push_str("save.json ");
+            push_expr(out, path, 0, false);
+            out.push(' ');
+            push_expr(out, value, 0, false);
+            if *append {
+                out.push_str(" append");
+            }
+        }
+        StmtKind::WinFind {
+            title,
+            class,
+            pid,
+            into,
+        } => {
+            out.push_str("win.find ");
+            push_expr(out, title, 0, false);
+            if let Some(class) = class {
+                out.push_str(" class=");
+                push_expr(out, class, 0, false);
+            }
+            if let Some(pid) = pid {
+                out.push_str(" pid=");
+                push_expr(out, pid, 0, false);
+            }
+            push_into(out, into);
+        }
+        StmtKind::WinActivate { target, timeout } => {
+            out.push_str("win.activate ");
+            push_expr(out, target, 0, false);
+            push_dur_opt(out, "timeout", *timeout, DEFAULT_ACTIVATE);
+        }
+        StmtKind::WinWait {
+            title,
+            class,
+            timeout,
+            into,
+        } => {
+            out.push_str("win.wait ");
+            push_expr(out, title, 0, false);
+            if let Some(class) = class {
+                out.push_str(" class=");
+                push_expr(out, class, 0, false);
+            }
+            push_dur_opt(out, "timeout", *timeout, DEFAULT_TIMEOUT);
+            if let Some(into) = into {
+                push_into(out, into);
+            }
+        }
+        StmtKind::WinActive { into } => {
+            out.push_str("win.active");
+            push_into(out, into);
+        }
+        StmtKind::WinList { into } => {
+            out.push_str("win.list");
+            if let Some(into) = into {
+                push_into(out, into);
+            }
+        }
+        StmtKind::If { .. } | StmtKind::RepeatCount { .. } | StmtKind::RepeatWhile { .. } => {}
+    }
+}
+
+fn push_open(out: &mut String, open: &WebOpen) {
+    out.push_str("web.open");
+    if open.browser != "chromium" {
+        out.push_str(" browser=");
+        push_word(out, &open.browser);
+    }
+    if let Some(profile) = &open.profile {
+        out.push_str(" profile=");
+        push_expr(out, profile, 0, false);
+    }
+    if let Some(attach) = &open.attach {
+        out.push_str(" attach=");
+        push_expr(out, attach, 0, false);
+    }
+    if open.headless {
+        out.push_str(" headless=true");
+    }
+}
+
+fn push_goto(out: &mut String, goto: &WebGoto) {
+    out.push_str("web.goto ");
+    push_expr(out, &goto.url, 0, false);
+    if goto.wait == LoadWait::Idle {
+        out.push_str(" wait=idle");
+    }
+}
+
+fn push_click(out: &mut String, click: &WebClick) {
+    out.push_str("web.click ");
+    push_expr(out, &click.selector, 0, false);
+    if click.button != Button::Left {
+        out.push_str(" button=");
+        out.push_str(button_name(click.button));
+    }
+    if click.count != 1 {
+        out.push_str(" count=");
+        out.push_str(&click.count.to_string());
+    }
+    push_dur_opt(out, "timeout", click.timeout, DEFAULT_TIMEOUT);
+}
+
+fn push_fill(out: &mut String, fill: &WebFill) {
+    out.push_str("web.fill ");
+    push_expr(out, &fill.selector, 0, false);
+    out.push(' ');
+    push_expr(out, &fill.text, 0, false);
+    push_dur_opt(out, "timeout", fill.timeout, DEFAULT_TIMEOUT);
+    if fill.secret {
+        out.push_str(" secret");
+    }
+}
+
+fn push_wait(out: &mut String, wait: &WebWait) {
+    out.push_str("web.wait_for ");
+    push_expr(out, &wait.selector, 0, false);
+    if wait.state != ElementState::Visible {
+        out.push_str(" state=");
+        out.push_str(match wait.state {
+            ElementState::Visible => "visible",
+            ElementState::Hidden => "hidden",
+            ElementState::Attached => "attached",
+        });
+    }
+    push_dur_opt(out, "timeout", wait.timeout, DEFAULT_TIMEOUT);
+}
+
+fn push_read(out: &mut String, read: &WebRead) {
+    out.push_str("web.read ");
+    push_expr(out, &read.selector, 0, false);
+    if let Some(attr) = &read.attr {
+        out.push_str(" attr=");
+        push_word(out, attr);
+    }
+    push_dur_opt(out, "timeout", read.timeout, DEFAULT_TIMEOUT);
+    push_into(out, &read.into);
+}
+
+fn push_select(out: &mut String, select: &WebSelect) {
+    out.push_str("web.select ");
+    push_expr(out, &select.selector, 0, false);
+    out.push(' ');
+    push_expr(out, &select.value, 0, false);
+    if select.by == SelectBy::Label {
+        out.push_str(" by=label");
+    }
+    push_dur_opt(out, "timeout", select.timeout, DEFAULT_TIMEOUT);
+}
+
+fn push_mouse(out: &mut String, click: &MouseClick) {
+    let name = match (click.button, click.count) {
+        (Button::Left, 2) => "mouse.double_click",
+        (Button::Right, 1) => "mouse.right_click",
+        _ => "mouse.click",
+    };
+    out.push_str(name);
+    if let Some((x, y)) = &click.at {
+        out.push(' ');
+        push_expr(out, x, 0, false);
+        out.push(' ');
+        push_expr(out, y, 0, false);
+    }
+    if name == "mouse.click" && click.button != Button::Left {
+        out.push_str(" button=");
+        out.push_str(button_name(click.button));
+    }
+    if name == "mouse.click" && click.count != 1 {
+        out.push_str(" count=");
+        out.push_str(&click.count.to_string());
+    }
+}
+
+fn push_into(out: &mut String, name: &str) {
+    out.push_str(" into $");
+    out.push_str(name);
+}
+
+fn push_dur_opt(out: &mut String, name: &str, dur: DurationMs, default: DurationMs) {
+    if dur == default {
+        return;
+    }
+    out.push(' ');
+    out.push_str(name);
+    out.push('=');
+    push_dur(out, dur);
+}
+
+fn push_dur(out: &mut String, dur: DurationMs) {
+    let ms = dur.as_millis();
+    if ms != 0 && ms.is_multiple_of(60_000) {
+        out.push_str(&(ms / 60_000).to_string());
+        out.push('m');
+    } else if ms != 0 && ms.is_multiple_of(1_000) {
+        out.push_str(&(ms / 1_000).to_string());
+        out.push('s');
+    } else {
+        out.push_str(&ms.to_string());
+        out.push_str("ms");
+    }
+}
+
+fn button_name(button: Button) -> &'static str {
+    match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+    }
+}
+
+fn push_word(out: &mut String, word: &str) {
+    if is_bare_word(word) {
+        out.push_str(word);
+    } else {
+        push_lit(out, word);
+    }
+}
+
+fn is_bare_word(word: &str) -> bool {
+    let mut parts = word.split('+');
+    parts.all(|part| {
+        let mut chars = part.chars();
+        match chars.next() {
+            Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {}
+            _ => return false,
+        }
+        chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }) && word.split('+').any(|part| !part.is_empty())
+}
+
+fn push_expr(out: &mut String, expr: &Expr, parent: u8, right: bool) {
+    if needs_paren(expr, parent, right) {
+        out.push('(');
+        push_expr_body(out, expr);
+        out.push(')');
+    } else {
+        push_expr_body(out, expr);
+    }
+}
+
+fn push_expr_body(out: &mut String, expr: &Expr) {
+    match expr {
+        Expr::String { parts, .. } => push_parts(out, parts),
+        Expr::Int { value, .. } => out.push_str(&value.to_string()),
+        Expr::Bool { value, .. } => out.push_str(if *value { "true" } else { "false" }),
+        Expr::Var { name, .. } => {
+            out.push('$');
+            out.push_str(name);
+        }
+        Expr::Env { name, .. } => {
+            out.push_str("$env.");
+            out.push_str(name);
+        }
+        Expr::List { items, .. } => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_expr(out, item, 0, false);
+            }
+            out.push(']');
+        }
+        Expr::Map { entries, .. } => {
+            out.push('{');
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                if is_ident(key) {
+                    out.push_str(key);
+                } else {
+                    push_lit(out, key);
+                }
+                out.push_str(": ");
+                push_expr(out, value, 0, false);
+            }
+            out.push('}');
+        }
+        Expr::Now { .. } => out.push_str("now()"),
+        Expr::Field { base, field, .. } => {
+            push_expr(out, base, FIELD_PREC, false);
+            out.push('.');
+            out.push_str(field);
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => {
+            out.push_str("not ");
+            push_expr(out, expr, NOT_PREC, false);
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            let prec = bin_prec(*op);
+            push_expr(out, left, prec, false);
+            out.push(' ');
+            out.push_str(bin_text(*op));
+            out.push(' ');
+            push_expr(out, right, prec, true);
+        }
+    }
+}
+
+const NOT_PREC: u8 = 3;
+const FIELD_PREC: u8 = 9;
+
+fn needs_paren(expr: &Expr, parent: u8, right: bool) -> bool {
+    let prec = expr_prec(expr);
+    if prec > parent {
+        return false;
+    }
+    if prec < parent {
+        return true;
+    }
+    match expr {
+        Expr::Binary { op, .. } if is_comparison(*op) => true,
+        Expr::Binary { .. } => right,
+        _ => false,
+    }
+}
+
+fn expr_prec(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Binary { op, .. } => bin_prec(*op),
+        Expr::Unary { .. } => NOT_PREC,
+        Expr::Field { .. } => FIELD_PREC,
+        _ => 10,
+    }
+}
+
+fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => 4,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
+    }
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+    )
+}
+
+fn bin_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Gt => ">",
+        BinOp::Le => "<=",
+        BinOp::Ge => ">=",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+    }
+}
+
+fn push_parts(out: &mut String, parts: &[Part]) {
+    out.push('"');
+    for part in parts {
+        match part {
+            Part::Lit(lit) => push_escaped(out, lit),
+            Part::Var { name, .. } => {
+                out.push('$');
+                out.push_str(name);
+            }
+            Part::Env { name, .. } => {
+                out.push_str("$env.");
+                out.push_str(name);
+            }
+            Part::Group(expr) => {
+                out.push_str("$(");
+                push_expr(out, expr, 0, false);
+                out.push(')');
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn push_lit(out: &mut String, text: &str) {
+    push_parts(out, &[Part::Lit(text.to_owned())]);
+}
+
+fn push_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn is_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messy_script_becomes_canonical_and_stays_there() {
+        let source = "# keep me\n\n$n=1+2*3\nif $n>0 # yes\nlog \"hi $n\" # trailing\nelse # other\nlog \"no\"\nend # done\n\nrepeat 2 as $i\nlog $i\nend\n";
+        let expected = "# keep me\n\n$n = 1 + 2 * 3\nif $n > 0 # yes\n  log \"hi $n\" # trailing\nelse # other\n  log \"no\"\nend # done\n\nrepeat 2 as $i\n  log $i\nend\n";
+        let once = format_source(source).unwrap();
+        assert_eq!(once, expected);
+        assert_eq!(format_source(&once).unwrap(), once);
+    }
+
+    #[test]
+    fn parentheses_follow_precedence() {
+        let source = "$a = ($n + 2) * 3\n$b = not $ok == true\n$c = \"hi $($n + 1)\"\n";
+        let formatted = format_source(source).unwrap();
+        assert!(formatted.contains("$a = ($n + 2) * 3"));
+        assert!(formatted.contains("$b = not $ok == true"));
+        assert!(formatted.contains("$c = \"hi $($n + 1)\""));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn defaults_are_omitted_and_words_stay_tight() {
+        let source = "web.open headless=false\nweb.click \"#ok\" timeout=10s button=left count=1\nmouse.move 1 2 dur=300ms\nexit 0\nkb.hotkey ctrl+shift+t\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(
+            formatted,
+            "web.open\nweb.click \"#ok\"\nmouse.move 1 2\nexit\nkb.hotkey ctrl+shift+t\n"
+        );
+    }
+
+    #[test]
+    fn a_script_that_does_not_parse_is_not_rewritten() {
+        let err = format_source("if $ok\n").unwrap_err();
+        assert!(err[0].message.contains("unclosed if"));
+    }
+}

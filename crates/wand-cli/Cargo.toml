@@ -1,0 +1,67 @@
+[package]
+name = "wand-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Scripting language for Linux desktop and browser automation"
+repository = "https://github.com/beli0135-groove/wand"
+
+[package.metadata.deb]
+name = "wand"
+maintainer = "beli0135-groove"
+copyright = "2026, beli0135-groove"
+section = "utils"
+depends = "$auto"
+recommends = ["chromium"]
+license-file = ["../../LICENSE", "0"]
+assets = [
+    ["target/release/wand", "usr/bin/", "755"],
+    ["../../LICENSE", "usr/share/doc/wand/copyright", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "wand"
+auto-req = "no"
+require-sh = false
+assets = [
+    { source = "target/release/wand", dest = "/usr/bin/wand", mode = "755" },
+    { source = "LICENSE", dest = "/usr/share/licenses/wand/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.recommends]
+chromium = "*"
+
+[package.metadata.generate-rpm.variants.fedora]
+release = "1.fc"
+
+[package.metadata.generate-rpm.variants.fedora.requires]
+libxkbcommon = "*"
+
+[package.metadata.generate-rpm.variants.suse]
+release = "1.suse"
+
+[package.metadata.generate-rpm.variants.suse.requires]
+libxkbcommon0 = "*"
+
+[[bin]]
+name = "wand"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ariadne.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wand-browser = { path = "../wand-browser" }
+wand-desktop = { path = "../wand-desktop" }
+wand-ir = { path = "../wand-ir" }
+wand-runtime = { path = "../wand-runtime" }
+wand-syntax = { path = "../wand-syntax" }
+wand-window = { path = "../wand-window" }
+
+[lints]
+workspace = true

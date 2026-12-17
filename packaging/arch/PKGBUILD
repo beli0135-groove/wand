@@ -1,0 +1,20 @@
+# Maintainer: beli0135-groove
+# The release binary and LICENSE are placed next to this file by
+# packaging/build-release.sh. makepkg only archives them.
+pkgname=wand
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Scripting language for Linux desktop and browser automation'
+arch=('x86_64')
+url='https://github.com/beli0135-groove/wand'
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon')
+optdepends=('chromium: web commands')
+options=('!strip' '!debug')
+source=(wand LICENSE)
+sha256sums=('SKIP' 'SKIP')
+
+package() {
+  install -Dm755 wand "${pkgdir}/usr/bin/wand"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
