@@ -7,4 +7,4 @@ mod value;
 
 pub use error::RuntimeError;
 pub use exec::{Env, Outcome, execute};
-pub use value::SecretDisplay;
+pub use value::{SecretDisplay, Slots};

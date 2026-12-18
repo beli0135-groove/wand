@@ -40,6 +40,7 @@ fn assemble_until(
     in_block: bool,
 ) -> Result<(Vec<Stmt>, Stop), SyntaxError> {
     let mut stmts = Vec::new();
+    let mut seen_fn = false;
     while *index < lines.len() {
         let line = &lines[*index];
         match &line.line.kind {
@@ -154,6 +155,47 @@ fn assemble_until(
                         end_trailing,
                     },
                 });
+            }
+            LineKind::Fn { name, params } => {
+                if in_block {
+                    return Err(SyntaxError::new(
+                        line.line.span.clone(),
+                        "fn must be at the top level",
+                    ));
+                }
+                let span = line.line.span.clone();
+                let leading = line.leading.clone();
+                let trailing = line.trailing.clone();
+                let name = name.clone();
+                let params = params.clone();
+                *index += 1;
+                let (body, stop) = assemble_until(lines, index, true)?;
+                let (end_leading, end_trailing) = end_of("fn", &span, stop)?;
+                seen_fn = true;
+                stmts.push(Stmt {
+                    span,
+                    leading,
+                    trailing,
+                    kind: StmtKind::Fn {
+                        name,
+                        params,
+                        body,
+                        end_leading,
+                        end_trailing,
+                    },
+                });
+            }
+            LineKind::Stmt(StmtKind::Local { .. }) if in_block => {
+                return Err(SyntaxError::new(
+                    line.line.span.clone(),
+                    "local must appear before functions",
+                ));
+            }
+            LineKind::Stmt(StmtKind::Local { .. }) if seen_fn => {
+                return Err(SyntaxError::new(
+                    line.line.span.clone(),
+                    "local must appear before functions",
+                ));
             }
             LineKind::Stmt(kind) => {
                 stmts.push(Stmt {

@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use crate::Span;
 use crate::ast::{
     Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, KbType, LoadWait, MouseClick,
-    MouseDrag, MouseMove, MouseScroll, SelectBy, StmtKind, WebClick, WebEval, WebFill, WebGoto,
-    WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
+    MouseDrag, MouseMove, MouseScroll, Param, SelectBy, StmtKind, WebClick, WebEval, WebFill,
+    WebGoto, WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait,
+    WinGuard,
 };
 use crate::error::SyntaxError;
 
@@ -37,6 +38,7 @@ pub enum LineKind {
     End,
     RepeatCount { count: Expr, index: Option<String> },
     RepeatWhile(Expr),
+    Fn { name: String, params: Vec<Param> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,21 @@ pub enum RawLine {
         path: String,
         items: Vec<Item>,
     },
+    Fn {
+        span: Span,
+        name: String,
+        params: Vec<Param>,
+    },
+    Local {
+        span: Span,
+        name: String,
+        expr: Option<Expr>,
+    },
+    Call {
+        span: Span,
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 pub fn shift_raw(line: RawLine, offset: usize) -> RawLine {
@@ -73,6 +90,36 @@ pub fn shift_raw(line: RawLine, offset: usize) -> RawLine {
                 .map(|item| shift_item(item, offset))
                 .collect(),
         },
+        RawLine::Fn { span, name, params } => RawLine::Fn {
+            span: shift_span(span, offset),
+            name,
+            params: params
+                .into_iter()
+                .map(|param| shift_param(param, offset))
+                .collect(),
+        },
+        RawLine::Local { span, name, expr } => RawLine::Local {
+            span: shift_span(span, offset),
+            name,
+            expr: expr.map(|expr| shift_expr(expr, offset)),
+        },
+        RawLine::Call { span, name, args } => RawLine::Call {
+            span: shift_span(span, offset),
+            name,
+            args: args
+                .into_iter()
+                .map(|arg| shift_expr(arg, offset))
+                .collect(),
+        },
+    }
+}
+
+fn shift_param(param: Param, offset: usize) -> Param {
+    Param {
+        name: param.name,
+        by_ref: param.by_ref,
+        optional: param.optional,
+        default: param.default.map(|expr| shift_expr(expr, offset)),
     }
 }
 
@@ -156,6 +203,17 @@ fn shift_expr(expr: Expr, offset: usize) -> Expr {
             left: Box::new(shift_expr(*left, offset)),
             right: Box::new(shift_expr(*right, offset)),
         },
+        Expr::Null { span } => Expr::Null {
+            span: shift_span(span, offset),
+        },
+        Expr::Call { span, name, args } => Expr::Call {
+            span: shift_span(span, offset),
+            name,
+            args: args
+                .into_iter()
+                .map(|arg| shift_expr(arg, offset))
+                .collect(),
+        },
     }
 }
 
@@ -195,7 +253,75 @@ pub fn lower_line(line: RawLine) -> Result<Line, SyntaxError> {
             let kind = lower_command(&path, span.clone(), &items)?;
             Ok(Line { span, kind })
         }
+        RawLine::Fn { span, name, params } => Ok(Line {
+            span,
+            kind: LineKind::Fn { name, params },
+        }),
+        RawLine::Local { span, name, expr } => Ok(Line {
+            span,
+            kind: LineKind::Stmt(StmtKind::Local { name, expr }),
+        }),
+        RawLine::Call { span, name, args } => Ok(Line {
+            span,
+            kind: LineKind::Stmt(StmtKind::Call { name, args }),
+        }),
     }
+}
+
+pub fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "end"
+            | "break"
+            | "repeat"
+            | "include"
+            | "import"
+            | "assert"
+            | "sleep"
+            | "log"
+            | "print"
+            | "printf"
+            | "exit"
+            | "local"
+            | "return"
+            | "fn"
+            | "web.open"
+            | "web.close"
+            | "web.goto"
+            | "web.click"
+            | "web.fill"
+            | "web.wait_for"
+            | "web.read"
+            | "web.select"
+            | "web.type"
+            | "web.press"
+            | "web.screenshot"
+            | "web.eval"
+            | "web.move"
+            | "web.bring_to_front"
+            | "mouse.move"
+            | "mouse.drag"
+            | "mouse.scroll"
+            | "mouse.click"
+            | "mouse.double_click"
+            | "mouse.right_click"
+            | "kb.type"
+            | "kb.key"
+            | "kb.hotkey"
+            | "save.text"
+            | "save.csv"
+            | "save.json"
+            | "win.find"
+            | "win.activate"
+            | "win.wait"
+            | "win.active"
+            | "win.list"
+            | "win.close"
+            | "win.minimize"
+            | "win.guard"
+            | "win.guard_off"
+    )
 }
 
 fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, SyntaxError> {
@@ -216,9 +342,13 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         }
         "repeat" => return repeat_cmd(&mut bag, span),
         "include" => return include_cmd(&mut bag, span),
+        "import" => return import_cmd(&mut bag, span),
         "assert" => assert_cmd(&mut bag, span)?,
         "sleep" => sleep(&mut bag, span)?,
         "log" => log_cmd(&mut bag, span)?,
+        "print" => print_cmd(&mut bag, span)?,
+        "printf" => printf_cmd(&mut bag, span)?,
+        "return" => return_cmd(&mut bag, span)?,
         "exit" => exit_cmd(&mut bag, span)?,
         "web.open" => web_open(&mut bag, span)?,
         "web.close" => {
@@ -441,10 +571,66 @@ fn sleep(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
 
 fn log_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
     bag.reject_unknown_flags(&[], &span)?;
+    let file = match bag.opt("file") {
+        Some((value, opt_span)) => Some(text_opt(value, opt_span)?),
+        None => None,
+    };
     bag.reject_unknown_opts()?;
     let expr = bag.take_expr("text", &span)?.clone();
     bag.finish(&span)?;
-    Ok(StmtKind::Log { expr })
+    Ok(StmtKind::Log { expr, file })
+}
+
+fn print_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let expr = bag.take_expr("text", &span)?.clone();
+    bag.finish(&span)?;
+    Ok(StmtKind::Print { expr })
+}
+
+fn printf_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let format = bag.take_expr("format", &span)?.clone();
+    let args = bag.exprs.drain(..).cloned().collect();
+    bag.finish(&span)?;
+    Ok(StmtKind::Printf { format, args })
+}
+
+fn return_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let expr = bag.take_expr("value", &span)?.clone();
+    bag.finish(&span)?;
+    Ok(StmtKind::Return { expr })
+}
+
+fn import_cmd(bag: &mut Bag<'_>, span: Span) -> Result<LineKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let path = match bag.take_expr("path", &span)? {
+        Expr::String { parts, span } => plain_string(parts, span.clone())?,
+        other => {
+            return Err(SyntaxError::new(
+                other.span(),
+                "import path must be a plain string",
+            ));
+        }
+    };
+    bag.finish(&span)?;
+    Ok(LineKind::Stmt(StmtKind::Import { path }))
+}
+
+fn text_opt(value: &OptVal, span: Span) -> Result<Expr, SyntaxError> {
+    match value {
+        OptVal::Expr(expr) => Ok(expr.clone()),
+        OptVal::Word(word) => Ok(Expr::String {
+            span,
+            parts: vec![crate::Part::Lit(word.clone())],
+        }),
+        OptVal::Dur(_) => Err(SyntaxError::new(span, "file expects a path")),
+    }
 }
 
 fn exit_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {

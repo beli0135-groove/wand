@@ -6,20 +6,27 @@ Wand is a scripting language for Linux desktop and browser automation. A script 
 
 ## Installation
 
-Prebuilt packages are attached to [GitHub Releases](https://github.com/beli0135-groove/wand/releases) after the first `v*` tag. Download the asset for your distribution, then install it:
+Each merge to `main` replaces the packages on the [continuous](https://github.com/beli0135-groove/wand/releases/tag/continuous) prerelease. A `v*` tag publishes the same file names on that version's release. The names below follow version 0.2.0.
+
+- [wand_0.2.0-1_amd64.deb](https://github.com/beli0135-groove/wand/releases/download/continuous/wand_0.2.0-1_amd64.deb) for Debian, Ubuntu, and Mint
+- [wand-0.2.0-1.fc.x86_64.rpm](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1.fc.x86_64.rpm) for Fedora and RHEL
+- [wand-0.2.0-1.suse.x86_64.rpm](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1.suse.x86_64.rpm) for openSUSE
+- [wand-0.2.0-1-x86_64.pkg.tar.zst](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1-x86_64.pkg.tar.zst) for Arch, CachyOS, and Manjaro
+
+Download the file for your distribution, then install it:
 
 ```sh
 # Debian, Ubuntu, Mint
-sudo apt install ./wand_*.deb
+sudo apt install ./wand_0.2.0-1_amd64.deb
 
 # Fedora, RHEL
-sudo dnf install ./wand-*.fc.x86_64.rpm
+sudo dnf install ./wand-0.2.0-1.fc.x86_64.rpm
 
 # openSUSE
-sudo zypper install ./wand-*.suse.x86_64.rpm
+sudo zypper install ./wand-0.2.0-1.suse.x86_64.rpm
 
 # Arch, CachyOS, Manjaro
-sudo pacman -U ./wand-*.pkg.tar.zst
+sudo pacman -U ./wand-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Desktop input still needs a writable `/dev/uinput`. `web.*` still needs Chromium.
@@ -53,10 +60,14 @@ Save this as `hello.wand`. It does not open a browser or a window. `save.text` w
 ```
 $name = "Ada"
 if $name != ""
-  log "hi $name"
+  print "hi {{$name}}"
 end
-save.text "hello.txt" "hi $name"
+save.text "hello.txt" "hi {{$name}}"
+printf "saved %s" "hello.txt"
+log "started"
 ```
+
+`print` and `printf` write to the terminal. `log` appends a UTC timestamp and the text to `wand.log`. `file=PATH` chooses another file.
 
 ```bash
 wand check hello.wand

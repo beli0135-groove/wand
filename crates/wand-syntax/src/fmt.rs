@@ -92,6 +92,42 @@ fn push_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             push_end(out, indent, end_leading, end_trailing);
         }
+        StmtKind::Fn {
+            name,
+            params,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("fn ");
+            out.push_str(name);
+            out.push('(');
+            for (index, param) in params.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                if param.optional {
+                    out.push('?');
+                }
+                if param.by_ref {
+                    out.push('&');
+                }
+                out.push('$');
+                out.push_str(&param.name);
+                if let Some(default) = &param.default {
+                    out.push_str(" = ");
+                    push_expr(out, default, 0, false);
+                }
+            }
+            out.push(')');
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in body {
+                push_stmt(out, child, indent + 1);
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
         StmtKind::RepeatWhile {
             cond,
             body,
@@ -152,6 +188,7 @@ fn push_indent(out: &mut String, indent: usize) {
 
 fn push_simple(out: &mut String, kind: &StmtKind) {
     match kind {
+        StmtKind::Fn { .. } => {}
         StmtKind::Assign { name, expr } => {
             out.push('$');
             out.push_str(name);
@@ -162,9 +199,53 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             out.push_str("sleep ");
             push_dur(out, *dur);
         }
-        StmtKind::Log { expr } => {
+        StmtKind::Log { expr, file } => {
             out.push_str("log ");
             push_expr(out, expr, 0, false);
+            if let Some(file) = file {
+                out.push_str(" file=");
+                push_expr(out, file, 0, false);
+            }
+        }
+        StmtKind::Print { expr } => {
+            out.push_str("print ");
+            push_expr(out, expr, 0, false);
+        }
+        StmtKind::Printf { format, args } => {
+            out.push_str("printf ");
+            push_expr(out, format, 0, false);
+            for arg in args {
+                out.push(' ');
+                push_expr(out, arg, 0, false);
+            }
+        }
+        StmtKind::Local { name, expr } => {
+            out.push_str("local $");
+            out.push_str(name);
+            if let Some(expr) = expr {
+                out.push_str(" = ");
+                push_expr(out, expr, 0, false);
+            }
+        }
+        StmtKind::Return { expr } => {
+            out.push_str("return ");
+            push_expr(out, expr, 0, false);
+        }
+        StmtKind::Call { name, args } => {
+            out.push_str(name);
+            push_call_args(out, args);
+        }
+        StmtKind::Import { path } => {
+            out.push_str("import ");
+            push_expr(
+                out,
+                &Expr::String {
+                    span: 0..0,
+                    parts: vec![Part::Lit(path.clone())],
+                },
+                0,
+                false,
+            );
         }
         StmtKind::Exit { code } => {
             out.push_str("exit");
@@ -639,6 +720,11 @@ fn push_expr_body(out: &mut String, expr: &Expr) {
             out.push_str("not ");
             push_expr(out, expr, NOT_PREC, false);
         }
+        Expr::Null { .. } => out.push_str("null"),
+        Expr::Call { name, args, .. } => {
+            out.push_str(name);
+            push_call_args(out, args);
+        }
         Expr::Binary {
             op, left, right, ..
         } => {
@@ -714,23 +800,30 @@ fn bin_text(op: BinOp) -> &'static str {
     }
 }
 
+fn push_call_args(out: &mut String, args: &[Expr]) {
+    out.push('(');
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        push_expr(out, arg, 0, false);
+    }
+    out.push(')');
+}
+
 fn push_parts(out: &mut String, parts: &[Part]) {
     out.push('"');
     for part in parts {
         match part {
             Part::Lit(lit) => push_escaped(out, lit),
-            Part::Var { name, .. } => {
+            Part::Var { name, .. } | Part::Env { name, .. } => {
                 out.push('$');
                 out.push_str(name);
             }
-            Part::Env { name, .. } => {
-                out.push_str("$env.");
-                out.push_str(name);
-            }
             Part::Group(expr) => {
-                out.push_str("$(");
+                out.push_str("{{");
                 push_expr(out, expr, 0, false);
-                out.push(')');
+                out.push_str("}}");
             }
         }
     }
@@ -742,15 +835,23 @@ fn push_lit(out: &mut String, text: &str) {
 }
 
 fn push_escaped(out: &mut String, text: &str) {
-    for ch in text.chars() {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '{' && chars.get(index + 1) == Some(&'{') {
+            out.push_str("\\{{");
+            index += 2;
+            continue;
+        }
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             _ => out.push(ch),
         }
+        index += 1;
     }
 }
 
@@ -769,8 +870,8 @@ mod tests {
 
     #[test]
     fn messy_script_becomes_canonical_and_stays_there() {
-        let source = "# keep me\n\n$n=1+2*3\nif $n>0 # yes\nlog \"hi $n\" # trailing\nelse # other\nlog \"no\"\nend # done\n\nrepeat 2 as $i\nlog $i\nend\n";
-        let expected = "# keep me\n\n$n = 1 + 2 * 3\nif $n > 0 # yes\n  log \"hi $n\" # trailing\nelse # other\n  log \"no\"\nend # done\n\nrepeat 2 as $i\n  log $i\nend\n";
+        let source = "# keep me\n\n$n=1+2*3\nif $n>0 # yes\nprint \"hi {{$n}}\" # trailing\nelse # other\nprint \"no\"\nend # done\n\nrepeat 2 as $i\nprint $i\nend\n";
+        let expected = "# keep me\n\n$n = 1 + 2 * 3\nif $n > 0 # yes\n  print \"hi {{$n}}\" # trailing\nelse # other\n  print \"no\"\nend # done\n\nrepeat 2 as $i\n  print $i\nend\n";
         let once = format_source(source).unwrap();
         assert_eq!(once, expected);
         assert_eq!(format_source(&once).unwrap(), once);
@@ -778,11 +879,11 @@ mod tests {
 
     #[test]
     fn parentheses_follow_precedence() {
-        let source = "$a = ($n + 2) * 3\n$b = not $ok == true\n$c = \"hi $($n + 1)\"\n";
+        let source = "$a = ($n + 2) * 3\n$b = not $ok == true\n$c = \"hi {{$n + 1}}\"\n";
         let formatted = format_source(source).unwrap();
         assert!(formatted.contains("$a = ($n + 2) * 3"));
         assert!(formatted.contains("$b = not $ok == true"));
-        assert!(formatted.contains("$c = \"hi $($n + 1)\""));
+        assert!(formatted.contains("$c = \"hi {{$n + 1}}\""));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
     }
 
@@ -794,6 +895,17 @@ mod tests {
             formatted,
             "web.open\nweb.click \"#ok\"\nmouse.move 1 2\nexit\nkb.hotkey ctrl+shift+t\n"
         );
+    }
+
+    #[test]
+    fn functions_format_like_other_blocks() {
+        let source = "fn greet(&$name, ?$title, $n = 1)\nreturn $name\nend\ngreet($name, null)\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(
+            formatted,
+            "fn greet(&$name, ?$title, $n = 1)\n  return $name\nend\ngreet($name, null)\n"
+        );
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
     }
 
     #[test]

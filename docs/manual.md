@@ -33,6 +33,8 @@ wand doctor
   - [Control](#control)
 - [Commands](#commands)
   - [sleep](#sleep)
+  - [print](#print)
+  - [printf](#printf)
   - [log](#log)
   - [exit](#exit)
   - [web.open](#web-open)
@@ -217,7 +219,9 @@ Before a pull request, run format, clippy, and the test suite. See [CONTRIBUTING
 
 ## Packages and release infrastructure
 
-The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pushed tag that matches `v*` runs `.github/workflows/release.yml`. Ordinary pushes do not. The workflow builds four artifacts and attaches them, plus `SHA256SUMS`, to that GitHub Release.
+The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pull request into `main` runs `.github/workflows/ci.yml`. The job is named `check`. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Draft pull requests are skipped. A pull request from this repository that is not a draft queues a merge commit through `.github/workflows/automerge.yml`. GitHub creates that commit after `check` is required and green. Fork pull requests are not merged automatically. The `main` ruleset requires a pull request and a green `check`, and it blocks force-pushes. It does not require reviews.
+
+A push to `main` runs `.github/workflows/release.yml`. The workflow builds the four artifacts below and replaces them, plus `SHA256SUMS`, on the `continuous` prerelease. The release notes record the commit. `continuous` is not the latest release. Package file names still use the version in `Cargo.toml`. A pushed tag that matches `v*` runs the same build and attaches those files to that version's GitHub Release.
 
 | Job | Container | Script argument | Artifact |
 | --- | --- | --- | --- |
@@ -312,26 +316,31 @@ One command per line. `#` starts a comment that runs to the end of the line. Bla
 # comment
 $name = "Ada"
 if $name != ""
-  log "hi $name"
+  print "hi {{$name}}"
 end
 ```
 
 ### Values
 
+There are no written types. A value is a number, text, a bool, `null`, a list, or a map.
+
 | Form | Type | Example |
 | --- | --- | --- |
-| `"text"` | string | `"hi $name"` |
+| `"text"` or `'text'` | string | `"hi {{$name}}"`, `'emil'` |
 | integer | int | `3`, `-1` |
 | `true` / `false` | bool | `$ok = true` |
+| `null` | null | `return null` |
 | `[...]` | list | `[1, "a"]` |
 | `{...}` | map | `{title: "Ada", n: 1}` |
 | `$name` | the variable's type | `$name` |
 | `$env.NAME` | string, read when the line runs | `$env.USER` |
 | `now()` | string, UTC `YYYY-MM-DDTHH:MM:SSZ` | `now()` |
 
-Assignment is `$name =` expression. Names are ASCII identifiers. `$env` alone is an error. Use `$env.NAME`. A missing variable is `unknown variable $name`. A missing environment variable names that variable and the source line.
+Assignment is `$name =` expression. Names are ASCII identifiers. Keywords, commands, function names, and variable names are case-insensitive. `Greet` and `greet` are the same function. `$Name` and `$name` are the same variable. Text inside strings, file paths, and the name after `$env.` stay case-sensitive, because the environment on this machine is case-sensitive. `$env` alone is an error. Use `$env.NAME`. A missing variable is `unknown variable $name`. A missing environment variable names that variable and the source line.
 
-Inside a string, `$name` and `$env.NAME` are interpolated. `$(expr)` interpolates an expression. Escapes are `\\`, `\"`, `\$`, `\n`, and `\t`. Any other `\x` is an unknown escape.
+A string may open with `"` or `'`. The same character closes it. The other quote is ordinary text, so `'emil'`, `"emil"`, `"'emil'"`, and `'"emil"'` are all strings. `"'emil"` is not valid, because the opening `"` is never closed. Both quote styles interpolate `{{ }}` the same way. A `$` inside quotes is ordinary text, so `"cost is $5"` stays `cost is $5`.
+
+`{{$name}}` inserts that variable. `{{$env.NAME}}` inserts that environment variable. `{{expr}}` inserts an expression. `\{{` writes a literal `{{`. Escapes are `\\`, `\'` or `\"` for the active quote, `\n`, and `\t`. A missing closer or a missing `}}` is a parse error.
 
 Map keys are identifiers or quoted strings. A window value is a map with `title`, `class`, and `handle` as strings and `pid` as an int. `$w.title` reads a field. Field access on anything that is not a map fails. Other field names are accepted and checked as an unknown type.
 
@@ -348,7 +357,9 @@ Precedence, tightest first:
 5. `and`
 6. `or`
 
-`*` `/` `%` `+` `-` associate to the left. A comparison is not chained. Parentheses group. `and` and `or` only accept bools and skip the side they do not need. Arithmetic and `<` `>` `<=` `>=` only accept integers. `==` and `!=` accept two values of the same type. Overflow and division by zero fail with `integer arithmetic failed`.
+`*` `/` `%` `+` `-` associate to the left. A comparison is not chained. Parentheses group. `and` and `or` only accept bools and skip the side they do not need. `*` `/` `%` `-` and `<` `>` `<=` `>=` only accept integers. `==` and `!=` accept two values of the same type. Overflow and division by zero fail with `integer arithmetic failed`.
+
+`+` adds when every side is numeric, and concatenates otherwise. `1 + 2` is `3`. `"15" + 1` and `1 + "15"` are `16`. `"15" + "2"` is `17`. A numeric string is an optional `-` and then digits, with nothing else. `"a15" + 1` is `"a151"`. `"emil" + "beli"` is `"emilbeli"`. A number joined to a non-numeric string is text: `1 + "a15"` is `"1a15"`. `" 15"` is not numeric, because of the space, so it concatenates. `null`, `true`, and `false` cannot be used with `+`.
 
 ### Durations
 
@@ -376,11 +387,57 @@ include "other.wand"
 exit 1
 ```
 
-`if` requires a bool. `else` is optional. `end` closes `if` and `repeat`. `else` inside `repeat` is an error. An unclosed block is an error.
+`if` requires a bool. `else` is optional. `end` closes `if`, `repeat`, and `fn`. `else` inside `repeat` is an error. An unclosed block is an error. A function is a top-level block.
 
 `repeat COUNT` requires an integer. `as $i` is optional. The index is an integer. `repeat while` requires a bool. `break` is valid only inside a repeat. `assert` stops the script when the condition is false. The message is optional.
 
-`include "path"` is a plain string with no interpolation. The path is relative to the file that contains the `include`. The included text is spliced in before the check and the run. A missing file reports `cannot read`. A cycle reports `include cycle`.
+`include "path"` is a plain string with no interpolation. The path is relative to the file that contains the `include`. The included text is spliced in before the check and the run. A missing file reports `cannot read`. A cycle reports `include cycle`. `include` still pastes the whole file.
+
+`import "path"` uses the same path rules and loads only functions. A top-level command, assignment, `if`, or `repeat` in the imported file is an error, so importing a file cannot click, type, or exit on its own. A missing file reports `cannot read`. A cycle reports `import cycle`. The same function name defined twice is an error, including names that differ only by case. Nested imports are followed.
+
+```
+greet("Ada", "Dr")
+
+import "lib.wand"
+
+fn greet($name, $title)
+  print "hi {{$title}} {{$name}}"
+  return $name
+end
+```
+
+Order does not matter for functions. The whole file, including every `import`, is collected before any call is checked or run. A call may appear above its `fn`, two functions may call each other, and `import` does not have to sit above the call.
+
+```
+fn greet($name, $title)
+  print "hi {{$title}} {{$name}}"
+  return $name
+end
+
+greet("Ada", "Dr")
+$out = greet("Ada", "Dr")
+```
+
+Parameters sit in parentheses. Zero parameters is `fn name()`. More than one is a comma-separated list. A missing `)` or a trailing comma is a parse error. Arguments are expressions. Too few required arguments, or too many arguments, is an error. A call is a statement or the right-hand side of `$x =`.
+
+`&$name` is passed by reference. The function writes the caller's variable. A literal cannot be passed to `&$name`. `?$name` may be omitted. The value is then `null`. `?&$name` is an optional reference; omitting it binds nothing. A parameter may have a default literal: `fn foo($a = 1, $b, $c = true)`. The default is a number, string, bool, or `null`. Arguments fill from the left. There are no named arguments and no way to skip a parameter. A default is used only when the caller stops before that parameter, so `foo(5, "x")` sets `$a` to `5`, `$b` to `"x"`, and `$c` to `true`. `foo(5)` fails because `$b` is required. `?$name` is the form whose default is `null`.
+
+`null` is a value. `return null` is allowed. A missing `return` is an empty string, not `null`. `return` outside a function is an error. `break` still applies to `repeat`, not to the function.
+
+Names assigned inside the function are local. A normal parameter is local. An `&$name` parameter is the caller's variable. Outer variables can be read. They are written only through a reference parameter or a file `local`. A function name cannot be a built-in command or `now`. `true`, `false`, and `null` are not function names. Recursion is allowed. A call nested more than 64 deep reports `recursion depth exceeded`.
+
+```
+local $prefix = "hi"
+local $count
+
+fn greet($name)
+  print "{{$prefix}} {{$name}}"
+end
+```
+
+`local` declares a variable for this file only. Every `local` must appear before the first `fn`. It may follow `import` or a command. A `local` after a function is an error. `local $count` with no value is `null`. Functions in the file can read and write these variables. `import` does not copy them into the caller. A function that uses one still sees its own file's variable when the caller runs it.
+
+Running a file that contains only `fn` definitions defines those functions and then exits. The bodies do not run, because nothing calls them. A command written outside `fn` still runs if that file is the one you start. `import` rejects that command.
 
 `exit` stops the script immediately. Later lines do not run. The code defaults to `0`. It is an integer literal or an integer variable.
 
@@ -390,8 +447,6 @@ A name assigned in both branches with the same type is available after `end`. Th
 
 Defaults are omitted by `wand fmt`. A flag is a bare word. An option is `name=value`. An unknown command, option, or flag is an error.
 
-These names parse and then fail, because they are not implemented: `web.move`, `web.type`, `web.press`, `web.screenshot`, `web.eval`, `mouse.drag`, `mouse.scroll`. The `human` flag is rejected on every command.
-
 ### sleep
 
 ```
@@ -400,13 +455,34 @@ sleep DURATION
 
 Pause. Example: `sleep 500ms`.
 
+### print
+
+```
+print TEXT
+```
+
+Write the text to standard output. Numbers, bools, and `null` are printed as text.
+
+### printf
+
+```
+printf FORMAT ARG ...
+```
+
+Write to standard output. `%s` inserts the next argument as text. `%%` is a literal percent. Too few arguments, too many arguments, or a `%` that is not `%s` or `%%` is an error. `printf` is a command, not a function: no parentheses.
+
+```
+printf "hi %s" $name
+```
+
 ### log
 
 ```
 log TEXT
+log TEXT file=PATH
 ```
 
-Print the text to standard error. Numbers and bools are printed as text.
+Append one line to a file. The default file is `wand.log` in the current directory. `file=PATH` chooses another file. The line is `YYYY-MM-DDTHH:MM:SSZ`, a space, then the text. It does not also print to the terminal. A directory that cannot be created, or a file that cannot be opened, names the path.
 
 ### exit
 
@@ -771,9 +847,9 @@ Save this as `hello.wand`. It does not open a browser or a window.
 ```
 $name = "Ada"
 if $name != ""
-  log "hi $name"
+  print "hi {{$name}}"
 end
-save.text "hello.txt" "hi $name"
+save.text "hello.txt" "hi {{$name}}"
 ```
 
 ```sh

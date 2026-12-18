@@ -1,3 +1,7 @@
+## v. 0.2.0
+
+Functions, `import`, `{{ }}` strings, both quote styles, `+` for numbers and text, `null`, reference and optional parameters, file `local`, case-insensitive names, `print`, `printf`, and file `log`.
+
 ## v. 0.1.0
 
 100

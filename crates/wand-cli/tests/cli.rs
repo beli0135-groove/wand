@@ -21,8 +21,8 @@ fn run_prints_the_log_and_exits_zero() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("hi Ada"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("hi Ada"), "{stdout}");
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn fmt_check_fails_until_the_file_is_rewritten() {
     let dir = std::env::temp_dir().join(format!("wand-fmt-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("messy.wand");
-    let messy = "# keep me\n\n$n=1\nif $n>0\nlog \"yes\" # trailing\nend\n";
+    let messy = "# keep me\n\n$n=1\nif $n>0\nprint \"yes\" # trailing\nend\n";
     std::fs::write(&file, messy).unwrap();
     let check = wand()
         .arg("fmt")
@@ -79,7 +79,7 @@ fn fmt_check_fails_until_the_file_is_rewritten() {
     let formatted = std::fs::read_to_string(&file).unwrap();
     assert_eq!(
         formatted,
-        "# keep me\n\n$n = 1\nif $n > 0\n  log \"yes\" # trailing\nend\n"
+        "# keep me\n\n$n = 1\nif $n > 0\n  print \"yes\" # trailing\nend\n"
     );
     let again = wand()
         .arg("fmt")
@@ -110,7 +110,7 @@ fn demo_script_checks_and_runs_without_a_browser() {
     let file = dir.join("hello.wand");
     std::fs::write(
         &file,
-        "$name = \"Ada\"\nif $name != \"\"\n  log \"hi $name\"\nend\nsave.text \"hello.txt\" \"hi $name\"\n",
+        "$name = \"Ada\"\nif $name != \"\"\n  print \"hi {{$name}}\"\nend\nsave.text \"hello.txt\" \"hi {{$name}}\"\n",
     )
     .unwrap();
     let check = wand().arg("check").arg(&file).output().unwrap();
@@ -130,8 +130,8 @@ fn demo_script_checks_and_runs_without_a_browser() {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(stderr.contains("hi Ada"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("hi Ada"), "{stdout}");
     assert_eq!(
         std::fs::read_to_string(dir.join("hello.txt")).unwrap(),
         "hi Ada"
