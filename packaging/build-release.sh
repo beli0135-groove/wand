@@ -33,11 +33,11 @@ case "$kind" in
     ;;
   rpm-fedora)
     cargo install cargo-generate-rpm --version 0.21.1 --locked
-    cargo generate-rpm -p wand-cli --variant fedora -o "dist/wand-${version}-1.fc.x86_64.rpm"
+    cargo generate-rpm -p crates/wand-cli --variant fedora -o "dist/wand-${version}-1.fc.x86_64.rpm"
     ;;
   rpm-suse)
     cargo install cargo-generate-rpm --version 0.21.1 --locked
-    cargo generate-rpm -p wand-cli --variant suse -o "dist/wand-${version}-1.suse.x86_64.rpm"
+    cargo generate-rpm -p crates/wand-cli --variant suse -o "dist/wand-${version}-1.suse.x86_64.rpm"
     ;;
   arch)
     stage=$(mktemp -d "${root}/dist/.arch-stage.XXXXXX")
