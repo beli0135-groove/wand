@@ -72,6 +72,7 @@ pub struct Slots {
     values: Vec<Value>,
     scopes: Vec<HashMap<String, usize>>,
     file_locals: HashSet<String>,
+    params: Vec<Value>,
 }
 
 impl Slots {
@@ -80,7 +81,16 @@ impl Slots {
             values: Vec::new(),
             scopes: vec![HashMap::new()],
             file_locals: HashSet::new(),
+            params: Vec::new(),
         }
+    }
+
+    pub fn set_params(&mut self, params: Vec<Value>) {
+        self.params = params;
+    }
+
+    pub fn param(&self, index: u16) -> Option<&Value> {
+        self.params.get(usize::from(index))
     }
 
     pub fn mark_local(&mut self, name: &str) {
@@ -194,6 +204,9 @@ pub fn eval(
             .cloned()
             .ok_or_else(|| RuntimeError::new(span.clone(), format!("unknown variable ${name}"))),
         Expr::Env(name) => env_value(name, span, source, env).map(Value::Str),
+        Expr::Param(index) => vars.param(*index).cloned().ok_or_else(|| {
+            RuntimeError::new(span.clone(), format!("parameter {index} is not set"))
+        }),
         Expr::String(parts) => {
             let mut text = String::new();
             for part in parts {
@@ -235,6 +248,31 @@ pub fn eval(
                 }),
                 _ => Err(RuntimeError::new(span.clone(), "field access needs a map")),
             }
+        }
+        Expr::Index { base, index } => {
+            let value = eval(base, vars, env, span, source)?;
+            let Value::List(items) = value else {
+                return Err(RuntimeError::new(span.clone(), "index needs a list"));
+            };
+            let index = match eval(index, vars, env, span, source)? {
+                Value::Int(index) => index,
+                _ => {
+                    return Err(RuntimeError::new(
+                        span.clone(),
+                        "non-integer value used where a number is required",
+                    ));
+                }
+            };
+            let Some(index) = usize::try_from(index)
+                .ok()
+                .filter(|index| *index < items.len())
+            else {
+                return Err(RuntimeError::new(
+                    span.clone(),
+                    "list index is out of range",
+                ));
+            };
+            Ok(items[index].clone())
         }
         Expr::Unary { op, expr } => {
             let value = eval(expr, vars, env, span, source)?;
@@ -348,6 +386,13 @@ fn as_number(value: &Value) -> Option<i64> {
         Value::Int(value) => Some(*value),
         Value::Str(text) => numeric_text(text),
         _ => None,
+    }
+}
+
+pub fn argument_value(text: &str) -> Value {
+    match numeric_text(text) {
+        Some(value) => Value::Int(value),
+        None => Value::Str(text.to_owned()),
     }
 }
 

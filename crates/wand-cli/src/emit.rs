@@ -295,6 +295,12 @@ fn push_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, stmt: &Stmt, i
         StmtKind::Print { expr } => {
             out.push_str(&format!("{pad}print({})\n", py_expr(expr, false)));
         }
+        StmtKind::Input { prompt, into } => {
+            out.push_str(&format!(
+                "{pad}{into} = input({})\n",
+                py_expr(prompt, false)
+            ));
+        }
         StmtKind::Printf { format, args } => {
             let mut values = py_expr(format, false);
             for arg in args {
@@ -366,6 +372,13 @@ fn push_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, stmt: &Stmt, i
     }
 }
 
+fn py_atom(expr: &Expr) -> String {
+    match expr {
+        Expr::Binary { .. } | Expr::Unary { .. } => format!("({})", py_expr(expr, false)),
+        other => py_expr(other, false),
+    }
+}
+
 fn py_expr(expr: &Expr, secret: bool) -> String {
     if secret {
         if let Some(name) = env_name(expr) {
@@ -385,6 +398,11 @@ fn py_expr(expr: &Expr, secret: bool) -> String {
             }
         }
         Expr::Var { name, .. } => name.clone(),
+        Expr::Param { index, .. } => format!("param[{index}]"),
+        Expr::Index { base, index, .. } => {
+            format!("{}[{}]", py_atom(base), py_expr(index, false))
+        }
+        Expr::Field { base, field, .. } => format!("{}[{}]", py_atom(base), py_quote(field)),
         Expr::String { parts, .. } => {
             if let Some(name) = env_name(expr) {
                 format!("os.environ[{}]", py_quote(name))
@@ -431,6 +449,29 @@ fn py_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_index_becomes_a_python_index() {
+        let python = emit_python(
+            "$items = [10, \"a\"]\n$wins = [{title: \"Ada\"}]\n$grid = [[1, 2], [3, 4]]\nprint $items[0]\nprint $wins[0].title\nprint $grid[1][0]\n",
+            "KDE",
+        )
+        .unwrap();
+        assert!(python.contains("print(items[0])"));
+        assert!(python.contains("print(wins[0]['title'])"));
+        assert!(python.contains("print(grid[1][0])"));
+    }
+
+    #[test]
+    fn input_becomes_a_python_input() {
+        let python = emit_python(
+            "input \"How many times to loop:\" into $loops\nprint $param[0]\n",
+            "KDE",
+        )
+        .unwrap();
+        assert!(python.contains("loops = input('How many times to loop:')"));
+        assert!(python.contains("print(param[0])"));
+    }
 
     #[test]
     fn a_function_becomes_a_python_def() {

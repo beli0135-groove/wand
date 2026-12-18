@@ -35,6 +35,7 @@ wand doctor
   - [sleep](#sleep)
   - [print](#print)
   - [printf](#printf)
+  - [input](#input)
   - [log](#log)
   - [exit](#exit)
   - [web.open](#web-open)
@@ -76,7 +77,7 @@ wand doctor
 
 ## Installation
 
-Prebuilt packages are attached to [GitHub Releases](https://github.com/beli0135-groove/wand/releases) after the first `v*` tag. Download the asset that matches the distribution, then install that file. The package name is `wand`. It puts the binary at `/usr/bin/wand` and ships the GPL-3.0-or-later text.
+The deb, rpm, and Arch packages are at <https://github.com/beli0135-groove/wand/releases/tag/continuous>. A `v*` tag attaches the same kinds of files to that version's release. Download the file for the distribution, then install it. The package name is `wand`. It puts the binary at `/usr/bin/wand` and ships the GPL-3.0-or-later text.
 
 ```sh
 # Debian, Ubuntu, Mint
@@ -278,7 +279,7 @@ Those uploads are not done by this repository.
 
 ```sh
 wand check FILE
-wand run FILE [--backend auto|uinput|xtest|portal|wlroots] [--dry-run]
+wand run FILE [ARG ...]
 wand emit FILE [-o PATH]
 wand fmt FILE [--check]
 wand doctor [--json]
@@ -286,7 +287,7 @@ wand doctor [--json]
 
 `check` reads the file, splices `include`s, parses, and type-checks. It exits `0` when the script is valid and prints a source span when it is not. It does not move the pointer or open a browser.
 
-`run` does the same checks, then executes. `log` lines go to standard error. The exit code is the script's `exit` value. A failed command exits non-zero and prints the file, the line, and the message.
+`run` does the same checks, then executes. Arguments after the file are `$param[0]`, `$param[1]`, and so on, up to 255. One more argument fails with `too many parameters` before the script runs. Flags are written before the file, as in `wand run --dry-run --backend uinput file.wand 10 20`. `log` lines go to standard error. The exit code is the script's `exit` value. A failed command exits non-zero and prints the file, the line, and the message.
 
 `--dry-run` prints each action on standard output and does not touch the desktop, the browser, or window state. `web.fill` with `secret` prints `***` instead of the text. Files are not written.
 
@@ -334,7 +335,10 @@ There are no written types. A value is a number, text, a bool, `null`, a list, o
 | `{...}` | map | `{title: "Ada", n: 1}` |
 | `$name` | the variable's type | `$name` |
 | `$env.NAME` | string, read when the line runs | `$env.USER` |
+| `$param[N]` | text, or an integer when the text is numeric | `$param[0]` |
 | `now()` | string, UTC `YYYY-MM-DDTHH:MM:SSZ` | `now()` |
+
+`$param[N]` reads an argument passed after the script file. `N` is a literal integer from 0 through 254. `$param[255]`, a negative index, and `$param[$i]` are errors. `$PARAM[0]` is the same as `$param[0]`. `$param` without brackets is an ordinary variable and does not hold the arguments. A missing argument fails at runtime with `parameter N is not set`. Text that is an optional `-` and then digits, and nothing else, is an integer, so `10` can be a `repeat` count. `" 10"` and `10a` stay text. Anything else used as a number fails with `non-integer value used where a number is required`.
 
 Assignment is `$name =` expression. Names are ASCII identifiers. Keywords, commands, function names, and variable names are case-insensitive. `Greet` and `greet` are the same function. `$Name` and `$name` are the same variable. Text inside strings, file paths, and the name after `$env.` stay case-sensitive, because the environment on this machine is case-sensitive. `$env` alone is an error. Use `$env.NAME`. A missing variable is `unknown variable $name`. A missing environment variable names that variable and the source line.
 
@@ -345,6 +349,8 @@ A string may open with `"` or `'`. The same character closes it. The other quote
 Map keys are identifiers or quoted strings. A window value is a map with `title`, `class`, and `handle` as strings and `pid` as an int. `$w.title` reads a field. Field access on anything that is not a map fails. Other field names are accepted and checked as an unknown type.
 
 Lists and maps may have a trailing comma.
+
+`$name[INDEX]` reads one element of a list. `INDEX` is an integer expression, so `$items[0]`, `$items[$i]`, `$items[1 + 2]`, and `$grid[1][0]` all work. The element has no fixed type. `$wins[0].title` reads a field of that element. A negative index or an index past the last element is `list index is out of range`. Indexing anything other than a list is `index needs a list`. A non-integer index is `list index needs an integer`, or `non-integer value used where a number is required` when the value is only known at runtime. `$param[N]` is still a script argument. A variable named `$param` cannot be indexed.
 
 ### Operators
 
@@ -473,6 +479,21 @@ Write to standard output. `%s` inserts the next argument as text. `%%` is a lite
 
 ```
 printf "hi %s" $name
+```
+
+### input
+
+```
+input PROMPT into $name
+```
+
+Print `PROMPT` with no extra newline, then read one line. `into` is required. The line uses the same integer-or-text rule as `$param[N]`. An empty line is an empty string. End of input is `end of input`. `--dry-run` still reads the line, because a later `repeat` can depend on it.
+
+```
+input "How many times to loop:" into $loops
+repeat $loops
+  print $loops
+end
 ```
 
 ### log

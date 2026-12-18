@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use wand_browser::{Browser, Button as WebButton, ElementState, LoadWait, OpenOptions, SelectBy};
@@ -10,7 +11,7 @@ use wand_syntax::Button;
 use wand_window::{WindowControl, WindowInfo, WindowTarget};
 
 use crate::error::RuntimeError;
-use crate::value::{SecretDisplay, Slots, Value, eval};
+use crate::value::{SecretDisplay, Slots, Value, argument_value, eval};
 
 pub type Env = HashMap<String, String>;
 
@@ -33,6 +34,7 @@ struct ActiveGuard {
     timeout_ms: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     source: &str,
     program: &Program,
@@ -41,8 +43,11 @@ pub async fn execute(
     desktop: &mut impl DesktopInput,
     browser: &mut impl Browser,
     windows: &mut impl WindowControl,
+    args: &[String],
+    input: &mut dyn BufRead,
 ) -> Result<Outcome, RuntimeError> {
     let mut vars = Slots::new();
+    vars.set_params(args.iter().map(|arg| argument_value(arg)).collect());
     let functions = program
         .functions
         .iter()
@@ -68,6 +73,7 @@ pub async fn execute(
         &functions,
         false,
         0,
+        input,
     )
     .await?;
     let code = match halt {
@@ -100,6 +106,7 @@ fn run_ops<'a>(
     functions: &'a HashMap<String, &'a Function>,
     in_fn: bool,
     depth: usize,
+    input: &'a mut dyn BufRead,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Halt>, RuntimeError>> + 'a>> {
     Box::pin(async move {
         for op in ops {
@@ -107,7 +114,7 @@ fn run_ops<'a>(
                 OpKind::Assign { name, expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth,
+                        trace, guard, pointer, functions, depth, input,
                     )
                     .await?
                     {
@@ -126,7 +133,7 @@ fn run_ops<'a>(
                 OpKind::Print { expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth,
+                        trace, guard, pointer, functions, depth, input,
                     )
                     .await?
                     {
@@ -136,6 +143,30 @@ fn run_ops<'a>(
                     let text = value.as_text();
                     trace.push(format!("print {text}"));
                     logs.push(text);
+                }
+                OpKind::Input { prompt, into } => {
+                    let prompt = eval(prompt, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("input {prompt}"));
+                    let mut stdout = std::io::stdout().lock();
+                    write!(stdout, "{prompt}")
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err.to_string()))?;
+                    stdout
+                        .flush()
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err.to_string()))?;
+                    let mut line = String::new();
+                    let read = input
+                        .read_line(&mut line)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err.to_string()))?;
+                    if read == 0 {
+                        return Err(RuntimeError::new(op.span.clone(), "end of input"));
+                    }
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
+                    vars.assign(into, argument_value(&line), in_fn);
                 }
                 OpKind::Printf { format, args } => {
                     let format = eval(format, vars, env, &op.span, source)?.as_text();
@@ -170,7 +201,7 @@ fn run_ops<'a>(
                 OpKind::Return { expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth,
+                        trace, guard, pointer, functions, depth, input,
                     )
                     .await?
                     {
@@ -183,7 +214,7 @@ fn run_ops<'a>(
                 OpKind::Call { name, args } => {
                     match invoke(
                         name, args, op, source, env, dry_run, desktop, browser, windows, vars,
-                        logs, trace, guard, pointer, functions, depth,
+                        logs, trace, guard, pointer, functions, depth, input,
                     )
                     .await?
                     {
@@ -550,7 +581,7 @@ fn run_ops<'a>(
                     let body = if flag { then_body } else { else_body };
                     if let Some(halt) = run_ops(
                         body, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                        guard, pointer, functions, in_fn, depth,
+                        guard, pointer, functions, in_fn, depth, input,
                     )
                     .await?
                     {
@@ -572,7 +603,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, functions, in_fn, depth,
+                            trace, guard, pointer, functions, in_fn, depth, input,
                         )
                         .await?
                         {
@@ -592,7 +623,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, functions, in_fn, depth,
+                            trace, guard, pointer, functions, in_fn, depth, input,
                         )
                         .await?
                         {
@@ -807,16 +838,209 @@ fn eval_call<'a>(
     pointer: &'a mut (i32, i32),
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
+    input: &'a mut dyn BufRead,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallEnd, RuntimeError>> + 'a>> {
     Box::pin(async move {
-        if let Expr::Call { name, args } = expr {
-            invoke(
-                name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                guard, pointer, functions, depth,
-            )
-            .await
-        } else {
-            eval(expr, vars, env, &op.span, source).map(CallEnd::Value)
+        match expr {
+            Expr::Call { name, args } => {
+                invoke(
+                    name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                    trace, guard, pointer, functions, depth, input,
+                )
+                .await
+            }
+            Expr::String(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    let value = match part {
+                        wand_ir::Part::Group(inner) => {
+                            match eval_call(
+                                inner, op, source, env, dry_run, desktop, browser, windows, vars,
+                                logs, trace, guard, pointer, functions, depth, input,
+                            )
+                            .await?
+                            {
+                                CallEnd::Value(value) => value,
+                                CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                            }
+                        }
+                        _ => eval(
+                            &Expr::String(vec![part.clone()]),
+                            vars,
+                            env,
+                            &op.span,
+                            source,
+                        )?,
+                    };
+                    text.push_str(&value.as_text());
+                }
+                Ok(CallEnd::Value(Value::Str(text)))
+            }
+            Expr::List(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    match eval_call(
+                        item, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => values.push(value),
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    }
+                }
+                Ok(CallEnd::Value(Value::List(values)))
+            }
+            Expr::Map(entries) => {
+                let mut values = std::collections::BTreeMap::new();
+                for (key, expr) in entries {
+                    match eval_call(
+                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => {
+                            values.insert(key.clone(), value);
+                        }
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    }
+                }
+                Ok(CallEnd::Value(Value::Map(values)))
+            }
+            Expr::Field { base, field } => {
+                let value = match eval_call(
+                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                match value {
+                    Value::Map(map) => {
+                        map.get(field).cloned().map(CallEnd::Value).ok_or_else(|| {
+                            RuntimeError::new(op.span.clone(), format!("map has no field {field}"))
+                        })
+                    }
+                    _ => Err(RuntimeError::new(
+                        op.span.clone(),
+                        "field access needs a map",
+                    )),
+                }
+            }
+            Expr::Index { base, index } => {
+                let value = match eval_call(
+                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                let Value::List(items) = value else {
+                    return Err(RuntimeError::new(op.span.clone(), "index needs a list"));
+                };
+                let index = match eval_call(
+                    index, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(Value::Int(index)) => index,
+                    CallEnd::Value(_) => {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            "non-integer value used where a number is required",
+                        ));
+                    }
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                let Some(index) = usize::try_from(index)
+                    .ok()
+                    .filter(|index| *index < items.len())
+                else {
+                    return Err(RuntimeError::new(
+                        op.span.clone(),
+                        "list index is out of range",
+                    ));
+                };
+                Ok(CallEnd::Value(items[index].clone()))
+            }
+            Expr::Unary { op: unary, expr } => {
+                let value = match eval_call(
+                    expr, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                match (unary, value) {
+                    (wand_syntax::UnaryOp::Not, Value::Bool(flag)) => {
+                        Ok(CallEnd::Value(Value::Bool(!flag)))
+                    }
+                    _ => Err(RuntimeError::new(op.span.clone(), "not expects a bool")),
+                }
+            }
+            Expr::Binary {
+                op: binary,
+                left,
+                right,
+            } => {
+                let left = match eval_call(
+                    left, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                if matches!(binary, wand_syntax::BinOp::And | wand_syntax::BinOp::Or) {
+                    let Value::Bool(flag) = left else {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            "and and or expect bools",
+                        ));
+                    };
+                    if (*binary == wand_syntax::BinOp::And && !flag)
+                        || (*binary == wand_syntax::BinOp::Or && flag)
+                    {
+                        return Ok(CallEnd::Value(Value::Bool(flag)));
+                    }
+                    let right = match eval_call(
+                        right, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => value,
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    };
+                    return match right {
+                        Value::Bool(flag) => Ok(CallEnd::Value(Value::Bool(flag))),
+                        _ => Err(RuntimeError::new(
+                            op.span.clone(),
+                            "and and or expect bools",
+                        )),
+                    };
+                }
+                let right = match eval_call(
+                    right, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                crate::value::combine(*binary, left, right, &op.span).map(CallEnd::Value)
+            }
+            _ => eval(expr, vars, env, &op.span, source).map(CallEnd::Value),
         }
     })
 }
@@ -839,6 +1063,7 @@ fn invoke<'a>(
     pointer: &'a mut (i32, i32),
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
+    input: &'a mut dyn BufRead,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallEnd, RuntimeError>> + 'a>> {
     Box::pin(async move {
         if depth >= 64 {
@@ -857,7 +1082,7 @@ fn invoke<'a>(
         for arg in args {
             match eval_call(
                 arg, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace, guard,
-                pointer, functions, depth,
+                pointer, functions, depth, input,
             )
             .await?
             {
@@ -909,6 +1134,7 @@ fn invoke<'a>(
             functions,
             true,
             depth + 1,
+            input,
         )
         .await?;
         vars.pop_scope();
@@ -1225,6 +1451,8 @@ mod tests {
                 &mut desktop,
                 &mut browser,
                 &mut windows,
+                &[],
+                &mut std::io::empty(),
             ))?;
         Ok(Ran {
             outcome,
@@ -1357,6 +1585,47 @@ mod tests {
         assert!(err.message.contains("integer arithmetic failed"));
         let err = lower(&parse("$ok = true or $missing\n").expect("syntax")).unwrap_err();
         assert!(err.message.contains("unknown variable"));
+    }
+
+    #[test]
+    fn list_indexes_read_numbers_text_and_fields() {
+        let (outcome, _, _) = run(
+            "$items = [10, \"a\", 30]\nprint $items[0]\nprint $items[1]\n$i = 2\nprint $items[$i]\n$wins = [{title: \"Ada\"}]\nprint $wins[0].title\n$grid = [[1, 2], [3, 4]]\nprint $grid[1][0]\nprint $items[0 + 2]\nrepeat $items[0]\n  print \"n\"\nend\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        let mut expected = vec!["10", "a", "30", "Ada", "3", "30"];
+        expected.extend(std::iter::repeat_n("n", 10));
+        assert_eq!(
+            outcome.logs,
+            expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
+        let err = lower(&parse("$n = 1\nprint $n[0]\n").expect("syntax")).unwrap_err();
+        assert!(err.message.contains("index needs a list"));
+        let err =
+            lower(&parse("$items = [1]\nprint $items[\"a\"]\n").expect("syntax")).unwrap_err();
+        assert!(err.message.contains("list index needs an integer"));
+        let err = run("$items = [10]\nprint $items[1]\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("list index is out of range"));
+        let err = run("$items = [10]\nprint $items[-1]\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("list index is out of range"));
+        let err = run("$items = []\nprint $items[0]\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("list index is out of range"));
+        let err = run(
+            "fn wrapped()\n  return 1\nend\nprint wrapped()[0]\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("index needs a list"));
+        let err = run(
+            "fn label()\n  return \"a\"\nend\n$items = [1]\nprint $items[label()]\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("non-integer value"));
     }
 
     #[test]
@@ -1917,5 +2186,76 @@ mod tests {
         let err = expand_imports("import \"lib.wand\"\n", &main).unwrap_err();
         assert!(err.errors[0].message.contains("import cycle"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_io(source: &str, args: &[&str], lines: &str) -> Result<Outcome, RuntimeError> {
+        let program = lower(&parse(source).expect("syntax")).expect("check");
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut input = std::io::Cursor::new(lines.to_owned());
+        let mut desktop = MockDesktop::default();
+        let mut browser = MockBrowser::default();
+        let mut windows = wand_window::MockWindow::default();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                source,
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &args,
+                &mut input,
+            ))
+    }
+
+    #[test]
+    fn parameters_are_text_or_integers() {
+        let outcome = run_io("print $param[0]\nprint $param[1]\n", &["10", "Ada"], "").unwrap();
+        assert_eq!(outcome.logs, vec!["10".to_owned(), "Ada".to_owned()]);
+        let outcome = run_io("repeat $param[0]\n  print \"x\"\nend\n", &["2"], "").unwrap();
+        assert_eq!(outcome.logs, vec!["x".to_owned(), "x".to_owned()]);
+        let outcome = run_io("print $param[0]\n", &["10a"], "").unwrap();
+        assert_eq!(outcome.logs, vec!["10a".to_owned()]);
+        let mut args = vec!["n"; 254];
+        args.push("last");
+        let outcome = run_io("print $param[254]\n", &args, "").unwrap();
+        assert_eq!(outcome.logs, vec!["last".to_owned()]);
+        let err = run_io("print $param[1]\n", &["only"], "").unwrap_err();
+        assert!(
+            err.message.contains("parameter 1 is not set"),
+            "{}",
+            err.message
+        );
+        let err = run_io("repeat $param[0]\nend\n", &["abc"], "").unwrap_err();
+        assert!(err.message.contains("non-integer"), "{}", err.message);
+    }
+
+    #[test]
+    fn input_reads_a_line_and_keeps_numbers() {
+        let outcome = run_io(
+            "input \"How many times to loop:\" into $n\nrepeat $n\n  print \"x\"\nend\n",
+            &[],
+            "5\n",
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["x".to_owned(); 5]);
+        assert!(
+            outcome
+                .trace
+                .iter()
+                .any(|line| line.contains("How many times"))
+        );
+        let outcome = run_io("input \"name:\" into $n\nprint $n\n", &[], "Ada\n").unwrap();
+        assert_eq!(outcome.logs, vec!["Ada".to_owned()]);
+        let outcome = run_io("input \"name:\" into $n\nprint $n\n", &[], "\n").unwrap();
+        assert_eq!(outcome.logs, vec!["".to_owned()]);
+        let err = run_io("input \"name:\" into $n\n", &[], "").unwrap_err();
+        assert!(err.message.contains("end of input"), "{}", err.message);
+        let err = run_io("input \"n:\" into $n\nrepeat $n\nend\n", &[], "abc\n").unwrap_err();
+        assert!(err.message.contains("non-integer"), "{}", err.message);
     }
 }

@@ -313,6 +313,17 @@ fn rewrite_kind(
         StmtKind::Print { expr } => StmtKind::Print {
             expr: rewrite_expr(expr, map, shadow),
         },
+        StmtKind::Input { prompt, into } => {
+            let prompt = rewrite_expr(prompt, map, shadow);
+            let into = renamed(into, map, shadow);
+            if !map.contains_key(into.as_str()) && !shadow.contains(into.as_str()) {
+                shadow.insert(into.clone());
+            }
+            if map.contains_key(into.as_str()) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::Input { prompt, into }
+        }
         StmtKind::Printf { format, args } => StmtKind::Printf {
             format: rewrite_expr(format, map, shadow),
             args: args
@@ -683,6 +694,11 @@ fn rewrite_expr(expr: &Expr, map: &HashMap<String, String>, shadow: &HashSet<Str
             span: span.clone(),
             base: Box::new(rewrite_expr(base, map, shadow)),
             field: field.clone(),
+        },
+        Expr::Index { span, base, index } => Expr::Index {
+            span: span.clone(),
+            base: Box::new(rewrite_expr(base, map, shadow)),
+            index: Box::new(rewrite_expr(index, map, shadow)),
         },
         Expr::Unary { span, op, expr } => Expr::Unary {
             span: span.clone(),
