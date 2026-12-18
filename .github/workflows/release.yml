@@ -59,8 +59,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.0 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build the package
-        shell: bash
-        run: bash packaging/build-release.sh ${{ matrix.kind }}
+        shell: /bin/sh {0}
+        run: |
+          set -eu
+          PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+          export PATH
+          packaging/build-release.sh ${{ matrix.kind }}
       - uses: actions/upload-artifact@v4
         with:
           name: wand-${{ matrix.kind }}
