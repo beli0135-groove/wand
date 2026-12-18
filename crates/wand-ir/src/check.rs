@@ -202,6 +202,14 @@ fn lower_stmt(
                 expr: lower_expr(expr)?,
             }
         }
+        StmtKind::Input { prompt, into } => {
+            let prompt = text_expr(prompt, env, sigs)?;
+            env.insert(into.clone(), Ty::Any);
+            OpKind::Input {
+                prompt,
+                into: into.clone(),
+            }
+        }
         StmtKind::Printf { format, args } => {
             check_printf(format, args, env, sigs)?;
             OpKind::Printf {
@@ -751,6 +759,15 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Ty,
             let _ = call_args(name, args, span.clone(), env, sigs)?;
             Ok(Ty::Any)
         }
+        AstExpr::Param { index, .. } => {
+            if *index > 254 {
+                return Err(CheckError::new(
+                    expr.span(),
+                    "parameter index must be 0 through 254",
+                ));
+            }
+            Ok(Ty::Any)
+        }
         AstExpr::Field { base, field, .. } => {
             let base_ty = expr_ty(base, env, sigs)?;
             if !matches!(base_ty, Ty::Map | Ty::Any) {
@@ -761,6 +778,17 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Ty,
                 "pid" => Ty::Int,
                 _ => Ty::Any,
             })
+        }
+        AstExpr::Index { base, index, .. } => {
+            let base_ty = expr_ty(base, env, sigs)?;
+            if !matches!(base_ty, Ty::List | Ty::Any) {
+                return Err(CheckError::new(base.span(), "index needs a list"));
+            }
+            let index_ty = expr_ty(index, env, sigs)?;
+            if !matches!(index_ty, Ty::Int | Ty::Any) {
+                return Err(CheckError::new(index.span(), "list index needs an integer"));
+            }
+            Ok(Ty::Any)
         }
         AstExpr::Unary { op, expr, .. } => {
             let ty = expr_ty(expr, env, sigs)?;
@@ -1038,9 +1066,14 @@ fn lower_expr(expr: &AstExpr) -> Result<Expr, CheckError> {
             name: name.clone(),
             args: args.iter().map(lower_expr).collect::<Result<Vec<_>, _>>()?,
         },
+        AstExpr::Param { index, .. } => Expr::Param(*index),
         AstExpr::Field { base, field, .. } => Expr::Field {
             base: Box::new(lower_expr(base)?),
             field: field.clone(),
+        },
+        AstExpr::Index { base, index, .. } => Expr::Index {
+            base: Box::new(lower_expr(base)?),
+            index: Box::new(lower_expr(index)?),
         },
         AstExpr::Unary { op, expr, .. } => Expr::Unary {
             op: *op,

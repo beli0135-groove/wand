@@ -187,6 +187,11 @@ fn shift_expr(expr: Expr, offset: usize) -> Expr {
             base: Box::new(shift_expr(*base, offset)),
             field,
         },
+        Expr::Index { span, base, index } => Expr::Index {
+            span: shift_span(span, offset),
+            base: Box::new(shift_expr(*base, offset)),
+            index: Box::new(shift_expr(*index, offset)),
+        },
         Expr::Unary { span, op, expr } => Expr::Unary {
             span: shift_span(span, offset),
             op,
@@ -213,6 +218,10 @@ fn shift_expr(expr: Expr, offset: usize) -> Expr {
                 .into_iter()
                 .map(|arg| shift_expr(arg, offset))
                 .collect(),
+        },
+        Expr::Param { span, index } => Expr::Param {
+            span: shift_span(span, offset),
+            index,
         },
     }
 }
@@ -282,6 +291,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "log"
             | "print"
             | "printf"
+            | "input"
             | "exit"
             | "local"
             | "return"
@@ -348,6 +358,7 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         "log" => log_cmd(&mut bag, span)?,
         "print" => print_cmd(&mut bag, span)?,
         "printf" => printf_cmd(&mut bag, span)?,
+        "input" => input_cmd(&mut bag, span)?,
         "return" => return_cmd(&mut bag, span)?,
         "exit" => exit_cmd(&mut bag, span)?,
         "web.open" => web_open(&mut bag, span)?,
@@ -587,6 +598,15 @@ fn print_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
     let expr = bag.take_expr("text", &span)?.clone();
     bag.finish(&span)?;
     Ok(StmtKind::Print { expr })
+}
+
+fn input_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    let prompt = bag.take_expr("prompt", &span)?.clone();
+    let into = take_into(bag, &span, "input")?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::Input { prompt, into })
 }
 
 fn printf_cmd(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {

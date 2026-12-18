@@ -46,6 +46,9 @@ pub enum Command {
         /// Print the actions and do not touch the desktop or the browser.
         #[arg(long)]
         dry_run: bool,
+        /// Values available as $param[0], $param[1], and so on.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Parse and check a script.
     Check { file: std::path::PathBuf },
@@ -102,13 +105,24 @@ pub fn dispatch(cli: Cli) -> Result<i32, String> {
             file,
             backend,
             dry_run,
-        } => run_file(&file, backend, dry_run),
+            args,
+        } => {
+            if args.len() > 255 {
+                return Err("too many parameters".to_owned());
+            }
+            run_file(&file, backend, dry_run, &args)
+        }
         Command::Emit { file, output } => emit_file(&file, output.as_deref()),
         Command::Fmt { file, check } => format_file(&file, check),
     }
 }
 
-fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, String> {
+fn run_file(
+    file: &Path,
+    backend: BackendArg,
+    dry_run: bool,
+    args: &[String],
+) -> Result<i32, String> {
     let (source, program) = load_checked(file)?;
     let forced = match backend {
         BackendArg::Auto => None,
@@ -132,16 +146,40 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
     let env = std::env::vars().collect::<Env>();
     let outcome = if dry_run || choice.is_none() {
         let mut desktop = MockDesktop::default();
-        run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+        run_with_desktop(
+            &source,
+            &program,
+            &env,
+            dry_run,
+            &snapshot,
+            args,
+            &mut desktop,
+        )
     } else {
         match choice.map(|choice| choice.kind) {
             Some(BackendKind::Uinput) => {
                 let mut desktop = UinputDesktop::open().map_err(|err| err.message)?;
-                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+                run_with_desktop(
+                    &source,
+                    &program,
+                    &env,
+                    dry_run,
+                    &snapshot,
+                    args,
+                    &mut desktop,
+                )
             }
             Some(BackendKind::XTest) => {
                 let mut desktop = XTestDesktop::connect().map_err(|err| err.message)?;
-                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+                run_with_desktop(
+                    &source,
+                    &program,
+                    &env,
+                    dry_run,
+                    &snapshot,
+                    args,
+                    &mut desktop,
+                )
             }
             Some(BackendKind::Portal) => {
                 let devices = wand_desktop::PortalDevices {
@@ -151,7 +189,15 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
                 };
                 let mut desktop =
                     wand_desktop::PortalDesktop::connect(&devices).map_err(|err| err.message)?;
-                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+                run_with_desktop(
+                    &source,
+                    &program,
+                    &env,
+                    dry_run,
+                    &snapshot,
+                    args,
+                    &mut desktop,
+                )
             }
             Some(BackendKind::Wlroots) => {
                 let mut desktop = wand_desktop::WlrootsDesktop::from_flags(
@@ -159,7 +205,15 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
                     snapshot.wlroots_keyboard,
                 )
                 .map_err(|err| err.message)?;
-                run_with_desktop(&source, &program, &env, dry_run, &snapshot, &mut desktop)
+                run_with_desktop(
+                    &source,
+                    &program,
+                    &env,
+                    dry_run,
+                    &snapshot,
+                    args,
+                    &mut desktop,
+                )
             }
             None => return Err("internal: desktop backend was not chosen".to_owned()),
         }
@@ -182,6 +236,7 @@ fn run_with_desktop(
     env: &Env,
     dry_run: bool,
     snapshot: &SessionSnapshot,
+    args: &[String],
     desktop: &mut impl DesktopInput,
 ) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
     if program.needs_browser() && !dry_run {
@@ -192,6 +247,7 @@ fn run_with_desktop(
             env,
             dry_run,
             snapshot,
+            args,
             desktop,
             &mut browser,
         )
@@ -203,18 +259,21 @@ fn run_with_desktop(
             env,
             dry_run,
             snapshot,
+            args,
             desktop,
             &mut browser,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_browser(
     source: &str,
     program: &wand_ir::Program,
     env: &Env,
     dry_run: bool,
     snapshot: &SessionSnapshot,
+    args: &[String],
     desktop: &mut impl DesktopInput,
     browser: &mut impl Browser,
 ) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
@@ -236,6 +295,8 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    args,
+                    &mut std::io::stdin().lock(),
                 ))
             }
             WindowBackendKind::Ewmh => {
@@ -249,6 +310,8 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    args,
+                    &mut std::io::stdin().lock(),
                 ))
             }
             WindowBackendKind::Gnome => {
@@ -261,6 +324,8 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    args,
+                    &mut std::io::stdin().lock(),
                 ))
             }
             WindowBackendKind::Sway => {
@@ -273,6 +338,8 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    args,
+                    &mut std::io::stdin().lock(),
                 ))
             }
             WindowBackendKind::Hyprland => {
@@ -285,6 +352,8 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    args,
+                    &mut std::io::stdin().lock(),
                 ))
             }
         }
@@ -298,6 +367,8 @@ fn run_with_browser(
             desktop,
             browser,
             &mut windows,
+            args,
+            &mut std::io::stdin().lock(),
         ))
     }
 }
@@ -383,6 +454,21 @@ fn block_on<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_accepts_255_arguments_and_rejects_one_more() {
+        let mut command = vec!["wand", "run", "missing.wand"];
+        let mut accepted = Vec::new();
+        for index in 0..255 {
+            accepted.push(index.to_string());
+        }
+        command.extend(accepted.iter().map(String::as_str));
+        let err = dispatch(Cli::try_parse_from(&command).unwrap()).unwrap_err();
+        assert!(!err.contains("too many parameters"), "{err}");
+        command.push("256");
+        let err = dispatch(Cli::try_parse_from(&command).unwrap()).unwrap_err();
+        assert!(err.contains("too many parameters"), "{err}");
+    }
 
     #[test]
     fn unknown_backend_fails_to_parse() {

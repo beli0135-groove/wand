@@ -384,10 +384,23 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
         ));
         let field = just('.')
             .ignore_then(text::ascii::ident())
-            .map(|name: &str| canon(name));
+            .map(|name: &str| Postfix::Field(canon(name)));
+        let index = expr
+            .clone()
+            .padded_by(ws)
+            .delimited_by(just('['), just(']'))
+            .map_with(|index, extra| Postfix::Index {
+                index,
+                end: span_range(extra).end,
+            });
         let primary = atom
-            .then(field.repeated().collect::<Vec<_>>())
-            .map(|(base, fields)| apply_fields(base, fields));
+            .then(
+                choice((field, index))
+                    .padded_by(ws)
+                    .repeated()
+                    .collect::<Vec<_>>(),
+            )
+            .map(|(base, postfixes)| apply_postfix(base, postfixes));
         let product = left_assoc(
             primary,
             choice((
@@ -460,15 +473,33 @@ fn binary(op: BinOp, left: Expr, right: Expr) -> Expr {
     }
 }
 
-fn apply_fields(base: Expr, fields: Vec<String>) -> Expr {
+enum Postfix {
+    Field(String),
+    Index { index: Expr, end: usize },
+}
+
+fn apply_postfix(base: Expr, postfixes: Vec<Postfix>) -> Expr {
     let mut expr = base;
-    for field in fields {
-        let mut span = expr.span();
-        span.end = span.end.saturating_add(1 + field.len());
-        expr = Expr::Field {
-            span,
-            base: Box::new(expr),
-            field,
+    for postfix in postfixes {
+        expr = match postfix {
+            Postfix::Field(field) => {
+                let mut span = expr.span();
+                span.end = span.end.saturating_add(1 + field.len());
+                Expr::Field {
+                    span,
+                    base: Box::new(expr),
+                    field,
+                }
+            }
+            Postfix::Index { index, end } => {
+                let mut span = expr.span();
+                span.end = end;
+                Expr::Index {
+                    span,
+                    base: Box::new(expr),
+                    index: Box::new(index),
+                }
+            }
         };
     }
     expr
@@ -592,7 +623,9 @@ where
 }
 
 fn env_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
-    just("$env.")
+    just('$')
+        .ignore_then(text::ascii::ident().filter(|name: &&str| name.eq_ignore_ascii_case("env")))
+        .ignore_then(just('.'))
         .ignore_then(text::ascii::ident())
         .map_with(|name: &str, extra| Expr::Env {
             span: span_range(extra),
@@ -601,18 +634,48 @@ fn env_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
 }
 
 fn var_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
-    just('$')
-        .ignore_then(text::ascii::ident())
-        .try_map(|name: &str, span: SimpleSpan| {
-            if name.eq_ignore_ascii_case("env") {
-                Err(Rich::custom(span, "expected $env.NAME"))
-            } else {
-                Ok(Expr::Var {
-                    span: span.start()..span.end(),
-                    name: canon(name),
-                })
+    let ws = one_of(" \t").repeated().ignored();
+    let brackets = just('[')
+        .padded_by(ws)
+        .ignore_then(none_of(']').repeated().to_slice())
+        .padded_by(ws)
+        .then_ignore(just(']'));
+    let param = just('$')
+        .ignore_then(text::ascii::ident().filter(|name: &&str| name.eq_ignore_ascii_case("param")))
+        .then(brackets)
+        .validate(|(_, text): (&str, &str), extra, emitter| {
+            let span = span_range(extra);
+            let parsed = text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|index| *index <= 254);
+            if let Some(index) = parsed {
+                return Expr::Param { span, index };
             }
-        })
+            emitter.emit(Rich::custom(
+                extra.span(),
+                "parameter index must be 0 through 254",
+            ));
+            Expr::Var {
+                span,
+                name: "param".to_owned(),
+            }
+        });
+    let plain =
+        just('$')
+            .ignore_then(text::ascii::ident())
+            .validate(|name: &str, extra, emitter| {
+                let span = span_range(extra);
+                if name.eq_ignore_ascii_case("env") {
+                    emitter.emit(Rich::custom(extra.span(), "expected $env.NAME"));
+                }
+                Expr::Var {
+                    span,
+                    name: canon(name),
+                }
+            });
+    choice((param, plain))
 }
 
 fn word_value<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
@@ -706,6 +769,52 @@ mod tests {
             },
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn parameter_indexes_are_literal_and_bounded() {
+        let script = parse("print $param[0]\nprint $PARAM[254]\n").unwrap();
+        assert_eq!(script.stmts.len(), 2);
+        assert!(parse("$param = 1\n").is_ok());
+        let message = first_error("input \"How many times to loop:\"\n");
+        assert!(message.contains("into"), "{message}");
+        for source in [
+            "print $param[255]\n",
+            "print $param[-1]\n",
+            "print $param[$i]\n",
+        ] {
+            let message = first_error(source);
+            assert!(message.contains("parameter index"), "{source}: {message}");
+        }
+    }
+
+    #[test]
+    fn list_indexes_read_an_element() {
+        let script = parse(
+            "print $items[0]\nprint $items[$i]\nprint $wins[0].title\nprint $grid[0][1]\nprint $items[1 + 2]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            script.stmts[0].kind,
+            crate::StmtKind::Print {
+                expr: crate::Expr::Index { .. }
+            }
+        ));
+        assert!(matches!(
+            script.stmts[2].kind,
+            crate::StmtKind::Print {
+                expr: crate::Expr::Field { .. }
+            }
+        ));
+        match &script.stmts[3].kind {
+            crate::StmtKind::Print {
+                expr: crate::Expr::Index { index, .. },
+            } => {
+                assert!(matches!(index.as_ref(), crate::Expr::Int { value: 1, .. }));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(first_error("print $items[]\n").contains("found"));
     }
 
     #[test]

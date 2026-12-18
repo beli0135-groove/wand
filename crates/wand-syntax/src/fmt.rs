@@ -211,6 +211,12 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             out.push_str("print ");
             push_expr(out, expr, 0, false);
         }
+        StmtKind::Input { prompt, into } => {
+            out.push_str("input ");
+            push_expr(out, prompt, 0, false);
+            out.push_str(" into $");
+            out.push_str(into);
+        }
         StmtKind::Printf { format, args } => {
             out.push_str("printf ");
             push_expr(out, format, 0, false);
@@ -712,6 +718,12 @@ fn push_expr_body(out: &mut String, expr: &Expr) {
             out.push('.');
             out.push_str(field);
         }
+        Expr::Index { base, index, .. } => {
+            push_expr(out, base, FIELD_PREC, false);
+            out.push('[');
+            push_expr(out, index, 0, false);
+            out.push(']');
+        }
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
@@ -724,6 +736,11 @@ fn push_expr_body(out: &mut String, expr: &Expr) {
         Expr::Call { name, args, .. } => {
             out.push_str(name);
             push_call_args(out, args);
+        }
+        Expr::Param { index, .. } => {
+            out.push_str("$param[");
+            out.push_str(&index.to_string());
+            out.push(']');
         }
         Expr::Binary {
             op, left, right, ..
@@ -760,7 +777,7 @@ fn expr_prec(expr: &Expr) -> u8 {
     match expr {
         Expr::Binary { op, .. } => bin_prec(*op),
         Expr::Unary { .. } => NOT_PREC,
-        Expr::Field { .. } => FIELD_PREC,
+        Expr::Field { .. } | Expr::Index { .. } => FIELD_PREC,
         _ => 10,
     }
 }
@@ -906,6 +923,23 @@ mod tests {
             "fn greet(&$name, ?$title, $n = 1)\n  return $name\nend\ngreet($name, null)\n"
         );
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn list_indexes_format_without_spaces() {
+        let source = "print $items[ 0 ]\nprint $wins[ 0 ].title\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(formatted, "print $items[0]\nprint $wins[0].title\n");
+    }
+
+    #[test]
+    fn input_and_parameters_format_in_place() {
+        let source = "input \"How many times to loop:\" into $loops\nprint $param[ 12 ]\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(
+            formatted,
+            "input \"How many times to loop:\" into $loops\nprint $param[12]\n"
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub enum Expr {
         base: Box<Expr>,
         field: String,
     },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -36,6 +40,7 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Param(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +201,10 @@ pub enum OpKind {
     },
     Print {
         expr: Expr,
+    },
+    Input {
+        prompt: Expr,
+        into: String,
     },
     Printf {
         format: Expr,
