@@ -53,10 +53,14 @@ Save this as `hello.wand`. It does not open a browser or a window. `save.text` w
 ```
 $name = "Ada"
 if $name != ""
-  log "hi $name"
+  print "hi {{$name}}"
 end
-save.text "hello.txt" "hi $name"
+save.text "hello.txt" "hi {{$name}}"
+printf "saved %s" "hello.txt"
+log "started"
 ```
+
+`print` and `printf` write to the terminal. `log` appends a UTC timestamp and the text to `wand.log`. `file=PATH` chooses another file.
 
 ```bash
 wand check hello.wand

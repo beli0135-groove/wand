@@ -2,7 +2,7 @@ use chumsky::prelude::*;
 
 use crate::Script;
 use crate::Span;
-use crate::ast::{BinOp, DurationMs, Expr, Part, UnaryOp};
+use crate::ast::{BinOp, DurationMs, Expr, Param, Part, UnaryOp};
 use crate::blocks::{AnnotatedLine, assemble};
 use crate::error::SyntaxError;
 use crate::shape::{self, RawLine};
@@ -61,23 +61,25 @@ where
 }
 
 fn split_comment(body: &str) -> (&str, Option<String>) {
-    let mut in_string = false;
+    let mut quote = None;
     let mut escape = false;
     for (index, ch) in body.char_indices() {
-        if in_string {
+        if let Some(opener) = quote {
             if escape {
                 escape = false;
                 continue;
             }
-            match ch {
-                '\\' => escape = true,
-                '"' => in_string = false,
-                _ => {}
+            if ch == '\\' {
+                escape = true;
+                continue;
+            }
+            if ch == opener {
+                quote = None;
             }
             continue;
         }
         match ch {
-            '"' => in_string = true,
+            '"' | '\'' => quote = Some(ch),
             '#' => {
                 let comment = body[index..].trim_end().to_owned();
                 return (body[..index].trim_end(), Some(comment));
@@ -93,6 +95,16 @@ fn syntax_error(err: &Rich<'_, char>, offset: usize) -> SyntaxError {
     SyntaxError::new(span.start() + offset..span.end() + offset, err.to_string())
 }
 
+fn canon(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+fn ci_word<'src>(word: &'static str) -> impl Parser<'src, &'src str, (), Err<'src>> + Clone {
+    text::ascii::ident()
+        .filter(move |got: &&str| got.eq_ignore_ascii_case(word))
+        .ignored()
+}
+
 fn line_parser<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
     let expression = expr();
     let ws = one_of(" \t").repeated().ignored();
@@ -101,10 +113,16 @@ fn line_parser<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
         .ignored()
         .padded_by(ws);
 
-    choice((assign(expression.clone()), command(expression)))
-        .padded_by(ws)
-        .then_ignore(comment.or_not())
-        .then_ignore(end())
+    choice((
+        assign(expression.clone()),
+        fn_header(expression.clone()),
+        local_line(expression.clone()),
+        call_line(expression.clone()),
+        command(expression),
+    ))
+    .padded_by(ws)
+    .then_ignore(comment.or_not())
+    .then_ignore(end())
 }
 
 fn assign<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
@@ -120,9 +138,115 @@ where
         .then(expression)
         .map_with(|(name, value): (&str, Expr), extra| RawLine::Assign {
             span: span_range(extra),
-            name: name.to_owned(),
+            name: canon(name),
             expr: value,
         })
+}
+
+fn fn_header<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    let gap = one_of(" \t").repeated().at_least(1).ignored();
+    ci_word("fn")
+        .ignore_then(gap)
+        .ignore_then(text::ascii::ident())
+        .then_ignore(ws)
+        .then(param_list(expression))
+        .map_with(|(name, params): (&str, Vec<Param>), extra| RawLine::Fn {
+            span: span_range(extra),
+            name: canon(name),
+            params,
+        })
+}
+
+fn param_list<'src, E>(expression: E) -> impl Parser<'src, &'src str, Vec<Param>, Err<'src>> + Clone
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    param(expression)
+        .padded_by(ws)
+        .separated_by(just(','))
+        .collect::<Vec<_>>()
+        .delimited_by(just('('), just(')'))
+}
+
+fn param<'src, E>(expression: E) -> impl Parser<'src, &'src str, Param, Err<'src>> + Clone
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    just('?')
+        .or_not()
+        .then(just('&').or_not())
+        .then_ignore(just('$'))
+        .then(text::ascii::ident())
+        .then(
+            ws.ignore_then(just('='))
+                .ignore_then(ws)
+                .ignore_then(expression)
+                .or_not(),
+        )
+        .map(
+            |(((optional, by_ref), name), default): (((_, _), &str), _)| Param {
+                name: canon(name),
+                by_ref: by_ref.is_some(),
+                optional: optional.is_some(),
+                default,
+            },
+        )
+}
+
+fn local_line<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>>,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    let gap = one_of(" \t").repeated().at_least(1).ignored();
+    ci_word("local")
+        .ignore_then(gap)
+        .ignore_then(just('$'))
+        .ignore_then(text::ascii::ident())
+        .then(
+            ws.ignore_then(just('='))
+                .ignore_then(ws)
+                .ignore_then(expression)
+                .or_not(),
+        )
+        .map_with(|(name, expr): (&str, Option<Expr>), extra| RawLine::Local {
+            span: span_range(extra),
+            name: canon(name),
+            expr,
+        })
+}
+
+fn call_line<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    text::ascii::ident()
+        .then_ignore(ws)
+        .then(arg_list(expression))
+        .map_with(|(name, args): (&str, Vec<Expr>), extra| RawLine::Call {
+            span: span_range(extra),
+            name: canon(name),
+            args,
+        })
+}
+
+fn arg_list<'src, E>(expression: E) -> impl Parser<'src, &'src str, Vec<Expr>, Err<'src>> + Clone
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    expression
+        .padded_by(ws)
+        .separated_by(just(','))
+        .collect::<Vec<_>>()
+        .delimited_by(just('('), just(')'))
 }
 
 fn command<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
@@ -147,8 +271,8 @@ fn path<'src>() -> impl Parser<'src, &'src str, String, Err<'src>> {
     text::ascii::ident()
         .then(just('.').ignore_then(text::ascii::ident()).or_not())
         .map(|(head, tail): (&str, Option<&str>)| match tail {
-            Some(tail) => format!("{head}.{tail}"),
-            None => head.to_owned(),
+            Some(tail) => format!("{}.{}", canon(head), canon(tail)),
+            None => canon(head),
         })
 }
 
@@ -182,8 +306,11 @@ where
         .map_with(|(name, value): (&str, shape::OptVal), extra| shape::Item {
             span: span_range(extra),
             kind: shape::ItemKind::Opt {
-                name: name.to_owned(),
-                value,
+                name: canon(name),
+                value: match value {
+                    shape::OptVal::Word(word) => shape::OptVal::Word(canon(&word)),
+                    other => other,
+                },
             },
         })
 }
@@ -212,7 +339,7 @@ where
 fn word_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
     text::ascii::ident().map_with(|word: &str, extra| shape::Item {
         span: span_range(extra),
-        kind: shape::ItemKind::Word(word.to_owned()),
+        kind: shape::ItemKind::Word(canon(word)),
     })
 }
 
@@ -226,10 +353,10 @@ fn combo_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
                 .collect::<Vec<_>>(),
         )
         .map_with(|(head, rest): (&str, Vec<&str>), extra| {
-            let mut combo = head.to_owned();
+            let mut combo = canon(head);
             for part in rest {
                 combo.push('+');
-                combo.push_str(part);
+                combo.push_str(&canon(part));
             }
             shape::Item {
                 span: span_range(extra),
@@ -249,14 +376,15 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
             map_expr(expr.clone()),
             string_expr(expr.clone()),
             now_expr(),
+            call_expr(expr.clone()),
             env_expr(),
             var_expr(),
-            bool_expr(),
+            word_value(),
             int_expr(),
         ));
         let field = just('.')
             .ignore_then(text::ascii::ident())
-            .map(|name: &str| name.to_owned());
+            .map(|name: &str| canon(name));
         let primary = atom
             .then(field.repeated().collect::<Vec<_>>())
             .map(|(base, fields)| apply_fields(base, fields));
@@ -288,7 +416,7 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
                 None => left,
                 Some((op, right)) => binary(op, left, right),
             });
-        let nots = text::ascii::keyword("not")
+        let nots = ci_word("not")
             .padded_by(ws)
             .map_with(|_, extra| span_range(extra))
             .repeated()
@@ -306,11 +434,8 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
                 }
                 expr
             });
-        let and = left_assoc(
-            nots,
-            text::ascii::keyword("and").padded_by(ws).to(BinOp::And),
-        );
-        left_assoc(and, text::ascii::keyword("or").padded_by(ws).to(BinOp::Or))
+        let and = left_assoc(nots, ci_word("and").padded_by(ws).to(BinOp::And));
+        left_assoc(and, ci_word("or").padded_by(ws).to(BinOp::Or))
     })
 }
 
@@ -371,7 +496,7 @@ where
 {
     let ws = one_of(" \t").repeated().ignored();
     let key = choice((
-        text::ascii::ident().map(|name: &str| name.to_owned()),
+        text::ascii::ident().map(|name: &str| canon(name)),
         just('"')
             .ignore_then(none_of('"').repeated().to_slice())
             .then_ignore(just('"'))
@@ -393,11 +518,29 @@ where
 }
 
 fn now_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
-    text::ascii::keyword("now")
+    let ws = one_of(" \t").repeated().ignored();
+    ci_word("now")
+        .ignore_then(ws)
         .then_ignore(just('('))
+        .then_ignore(ws)
         .then_ignore(just(')'))
         .map_with(|_, extra| Expr::Now {
             span: span_range(extra),
+        })
+}
+
+fn call_expr<'src, P>(expr: P) -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone
+where
+    P: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    text::ascii::ident()
+        .then_ignore(ws)
+        .then(arg_list(expr))
+        .map_with(|(name, args): (&str, Vec<Expr>), extra| Expr::Call {
+            span: span_range(extra),
+            name: canon(name),
+            args,
         })
 }
 
@@ -405,79 +548,47 @@ fn string_expr<'src, P>(expr: P) -> impl Parser<'src, &'src str, Expr, Err<'src>
 where
     P: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
 {
+    choice((quoted(expr.clone(), '"'), quoted(expr, '\'')))
+}
+
+fn quoted<'src, P>(expr: P, quote: char) -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone
+where
+    P: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
     let escape = just('\\').ignore_then(choice((
-        just('\\').to('\\'),
-        just('"').to('"'),
-        just('$').to('$'),
-        just('n').to('\n'),
-        just('t').to('\t'),
+        just('\\').to(Part::Lit("\\".to_owned())),
+        just(quote).to(Part::Lit(quote.to_string())),
+        just('n').to(Part::Lit("\n".to_owned())),
+        just('t').to(Part::Lit("\t".to_owned())),
+        just('{')
+            .ignore_then(just('{'))
+            .to(Part::Lit("{{".to_owned())),
         any().try_map(|ch: char, span| {
-            Err::<char, _>(Rich::custom(span, format!("unknown escape \\{ch}")))
+            Err::<Part, _>(Rich::custom(span, format!("unknown escape \\{ch}")))
         }),
     )));
-    let escaped = escape.map(|ch| Part::Lit(ch.to_string()));
-    let plain = none_of("\"\\$")
+    let group = just("{{")
+        .ignore_then(expr.padded_by(ws))
+        .then_ignore(just("}}"))
+        .map(|inner| Part::Group(Box::new(inner)));
+    let brace = just('{')
+        .then_ignore(just('{').not())
+        .to(Part::Lit("{".to_owned()));
+    let plain = any()
+        .filter(move |ch: &char| *ch != quote && *ch != '\\' && *ch != '{')
         .repeated()
         .at_least(1)
         .to_slice()
         .map(|text: &str| Part::Lit(text.to_owned()));
-    let group = just('(')
-        .ignore_then(expr)
-        .then_ignore(just(')'))
-        .map(|inner| Part::Group(Box::new(inner)));
-    let named = text::ascii::ident()
-        .then(
-            just('.')
-                .ignore_then(text::ascii::ident())
-                .repeated()
-                .collect::<Vec<_>>(),
-        )
-        .try_map(|(name, fields): (&str, Vec<&str>), span| interpolation(name, &fields, span));
-    let interpolation = just('$').ignore_then(choice((group, named)));
-    choice((escaped, interpolation, plain))
+    choice((escape, group, brace, plain))
         .repeated()
         .collect::<Vec<_>>()
-        .delimited_by(just('"'), just('"'))
+        .delimited_by(just(quote), just(quote))
         .map_with(|parts, extra| Expr::String {
             span: span_range(extra),
             parts,
         })
-}
-
-fn interpolation<'src>(
-    name: &str,
-    fields: &[&str],
-    span: SimpleSpan,
-) -> Result<Part, Rich<'src, char>> {
-    let range = span.start()..span.end();
-    if name == "env" {
-        return match fields {
-            [env_name] => Ok(Part::Env {
-                span: range,
-                name: (*env_name).to_owned(),
-            }),
-            _ => Err(Rich::custom(span, "expected $env.NAME")),
-        };
-    }
-    let mut expr = Expr::Var {
-        span: range.clone(),
-        name: name.to_owned(),
-    };
-    if fields.is_empty() {
-        return Ok(Part::Var {
-            span: range,
-            name: name.to_owned(),
-        });
-    }
-    for field in fields {
-        let end = expr.span().end.saturating_add(1 + field.len());
-        expr = Expr::Field {
-            span: expr.span().start..end,
-            base: Box::new(expr),
-            field: (*field).to_owned(),
-        };
-    }
-    Ok(Part::Group(Box::new(expr)))
 }
 
 fn env_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
@@ -493,25 +604,32 @@ fn var_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
     just('$')
         .ignore_then(text::ascii::ident())
         .try_map(|name: &str, span: SimpleSpan| {
-            if name == "env" {
+            if name.eq_ignore_ascii_case("env") {
                 Err(Rich::custom(span, "expected $env.NAME"))
             } else {
                 Ok(Expr::Var {
                     span: span.start()..span.end(),
-                    name: name.to_owned(),
+                    name: canon(name),
                 })
             }
         })
 }
 
-fn bool_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
-    choice((
-        text::ascii::keyword("true").to(true),
-        text::ascii::keyword("false").to(false),
-    ))
-    .map_with(|value, extra| Expr::Bool {
-        span: span_range(extra),
-        value,
+fn word_value<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
+    text::ascii::ident().try_map(|word: &str, span: SimpleSpan| {
+        let range = span.start()..span.end();
+        match canon(word).as_str() {
+            "true" => Ok(Expr::Bool {
+                span: range,
+                value: true,
+            }),
+            "false" => Ok(Expr::Bool {
+                span: range,
+                value: false,
+            }),
+            "null" => Ok(Expr::Null { span: range }),
+            _ => Err(Rich::custom(span, "expected a value")),
+        }
     })
 }
 
@@ -574,8 +692,20 @@ mod tests {
 
     #[test]
     fn parses_assignment_and_interpolation() {
-        let script = parse("$name = \"hi $name and $env.USER\"\n").unwrap();
+        let script = parse("$name = \"hi {{$name}} and {{$env.USER}}\"\n").unwrap();
         assert_eq!(script.stmts.len(), 1);
+        let script = parse("$cost = \"cost is $5\"\n").unwrap();
+        match &script.stmts[0].kind {
+            crate::StmtKind::Assign { expr, .. } => match expr {
+                crate::Expr::String { parts, .. } => {
+                    assert!(
+                        matches!(parts.as_slice(), [crate::Part::Lit(text)] if text == "cost is $5")
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -585,11 +715,7 @@ mod tests {
             message.contains("$env.NAME") || message.contains("identifier"),
             "{message}"
         );
-        let message = first_error("$name = \"$env.\"\n");
-        assert!(
-            message.contains("$env.NAME") || message.contains("identifier"),
-            "{message}"
-        );
+        parse("$name = \"$env.\"\n").expect("a dollar sign is literal text");
     }
 
     #[test]
@@ -681,6 +807,10 @@ web.close
             ("web.open browser=firefox\n", "chromium"),
             ("sleep\n", "duration"),
             ("kb.key\n", "missing key"),
+            ("fn greet($name\n", ")"),
+            ("fn greet()\n", "unclosed fn"),
+            ("$n = \"hi {{$name\"\n", "}"),
+            ("$n = \"hi\n", "\""),
         ];
         for (source, needle) in cases {
             let message = first_error(source);

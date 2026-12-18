@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +11,7 @@ type Span = wand_syntax::Span;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
+    Null,
     Int(i64),
     Bool(bool),
     Str(String),
@@ -21,6 +22,7 @@ pub enum Value {
 impl Value {
     pub fn as_text(&self) -> String {
         match self {
+            Self::Null => "null".to_owned(),
             Self::Int(value) => value.to_string(),
             Self::Bool(value) => value.to_string(),
             Self::Str(value) => value.clone(),
@@ -40,6 +42,7 @@ impl Value {
 
     pub fn to_json(&self) -> serde_json::Value {
         match self {
+            Self::Null => serde_json::Value::Null,
             Self::Int(value) => serde_json::json!(value),
             Self::Bool(value) => serde_json::json!(value),
             Self::Str(value) => serde_json::Value::String(value.clone()),
@@ -65,16 +68,127 @@ impl fmt::Display for SecretDisplay {
     }
 }
 
+pub struct Slots {
+    values: Vec<Value>,
+    scopes: Vec<HashMap<String, usize>>,
+    file_locals: HashSet<String>,
+}
+
+impl Slots {
+    pub fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            scopes: vec![HashMap::new()],
+            file_locals: HashSet::new(),
+        }
+    }
+
+    pub fn mark_local(&mut self, name: &str) {
+        self.file_locals.insert(name.to_owned());
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(index) = scope.get(name) {
+                return self.values.get(*index);
+            }
+        }
+        None
+    }
+
+    pub fn assign(&mut self, name: &str, value: Value, in_fn: bool) {
+        if let Some(index) = self
+            .scopes
+            .last()
+            .and_then(|scope| scope.get(name))
+            .copied()
+        {
+            self.values[index] = value;
+            return;
+        }
+        if in_fn && !self.file_locals.contains(name) {
+            self.bind_current(name, value);
+            return;
+        }
+        if let Some(index) = self
+            .scopes
+            .first()
+            .and_then(|scope| scope.get(name))
+            .copied()
+        {
+            self.values[index] = value;
+        } else {
+            self.bind_root(name, value);
+        }
+    }
+
+    pub fn bind_current(&mut self, name: &str, value: Value) {
+        let index = self.values.len();
+        self.values.push(value);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_owned(), index);
+        }
+    }
+
+    fn bind_root(&mut self, name: &str, value: Value) {
+        let index = self.values.len();
+        self.values.push(value);
+        if let Some(scope) = self.scopes.first_mut() {
+            scope.insert(name.to_owned(), index);
+        }
+    }
+
+    pub fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    pub fn alias(&mut self, name: &str, target: &str) -> bool {
+        let Some(index) = self.index_of(target) else {
+            return false;
+        };
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_owned(), index);
+        }
+        true
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(index) = scope.get(name) {
+                return Some(*index);
+            }
+        }
+        None
+    }
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn eval(
     expr: &Expr,
-    vars: &HashMap<String, Value>,
+    vars: &Slots,
     env: &HashMap<String, String>,
     span: &Span,
     source: &str,
 ) -> Result<Value, RuntimeError> {
     match expr {
+        Expr::Null => Ok(Value::Null),
         Expr::Int(value) => Ok(Value::Int(*value)),
         Expr::Bool(value) => Ok(Value::Bool(*value)),
+        Expr::Call { .. } => Err(RuntimeError::new(
+            span.clone(),
+            "call is not evaluated here",
+        )),
         Expr::Var(name) => vars
             .get(name)
             .cloned()
@@ -139,7 +253,7 @@ fn binary(
     op: BinOp,
     left: &Expr,
     right: &Expr,
-    vars: &HashMap<String, Value>,
+    vars: &Slots,
     env: &HashMap<String, String>,
     span: &Span,
     source: &str,
@@ -163,13 +277,17 @@ fn binary(
     }
     let left = eval(left, vars, env, span, source)?;
     let right = eval(right, vars, env, span, source)?;
+    combine(op, left, right, span)
+}
+
+pub fn combine(op: BinOp, left: Value, right: Value, span: &Span) -> Result<Value, RuntimeError> {
     match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+        BinOp::Add => add_values(&left, &right, span),
+        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
             let (Value::Int(left), Value::Int(right)) = (&left, &right) else {
                 return Err(RuntimeError::new(span.clone(), "arithmetic needs integers"));
             };
             let value = match op {
-                BinOp::Add => left.checked_add(*right),
                 BinOp::Sub => left.checked_sub(*right),
                 BinOp::Mul => left.checked_mul(*right),
                 BinOp::Div => left.checked_div(*right),
@@ -199,11 +317,57 @@ fn binary(
     }
 }
 
-fn lookup<'a>(
-    name: &str,
-    vars: &'a HashMap<String, Value>,
-    span: &Span,
-) -> Result<&'a Value, RuntimeError> {
+fn add_values(left: &Value, right: &Value, span: &Span) -> Result<Value, RuntimeError> {
+    if matches!(
+        left,
+        Value::Bool(_) | Value::Null | Value::List(_) | Value::Map(_)
+    ) || matches!(
+        right,
+        Value::Bool(_) | Value::Null | Value::List(_) | Value::Map(_)
+    ) {
+        let message = if matches!(left, Value::Bool(_) | Value::Null)
+            || matches!(right, Value::Bool(_) | Value::Null)
+        {
+            "null, true, and false cannot be used with +"
+        } else {
+            "+ expects a number or text"
+        };
+        return Err(RuntimeError::new(span.clone(), message));
+    }
+    if let (Some(left), Some(right)) = (as_number(left), as_number(right)) {
+        return left
+            .checked_add(right)
+            .map(Value::Int)
+            .ok_or_else(|| RuntimeError::new(span.clone(), "integer arithmetic failed"));
+    }
+    Ok(Value::Str(format!("{}{}", left.as_text(), right.as_text())))
+}
+
+fn as_number(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(value) => Some(*value),
+        Value::Str(text) => numeric_text(text),
+        _ => None,
+    }
+}
+
+fn numeric_text(text: &str) -> Option<i64> {
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    if neg {
+        value.checked_neg()
+    } else {
+        Some(value)
+    }
+}
+
+fn lookup<'a>(name: &str, vars: &'a Slots, span: &Span) -> Result<&'a Value, RuntimeError> {
     vars.get(name)
         .ok_or_else(|| RuntimeError::new(span.clone(), format!("unknown variable ${name}")))
 }
