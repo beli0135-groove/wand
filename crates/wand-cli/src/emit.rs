@@ -282,8 +282,62 @@ fn push_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, stmt: &Stmt, i
                 push_stmt(out, used, stmt, indent + 1);
             }
         }
-        StmtKind::Log { expr } => {
+        StmtKind::Log { expr, file } => {
+            let path = match file {
+                Some(file) => py_expr(file, false),
+                None => "\"wand.log\"".to_owned(),
+            };
+            out.push_str(&format!(
+                "{pad}open({path}, \"a\", encoding=\"utf-8\").write({} + \"\\n\")\n",
+                py_expr(expr, false)
+            ));
+        }
+        StmtKind::Print { expr } => {
             out.push_str(&format!("{pad}print({})\n", py_expr(expr, false)));
+        }
+        StmtKind::Printf { format, args } => {
+            let mut values = py_expr(format, false);
+            for arg in args {
+                values.push_str(", ");
+                values.push_str(&py_expr(arg, false));
+            }
+            out.push_str(&format!("{pad}print({values})\n"));
+        }
+        StmtKind::Local { name, expr } => {
+            let value = match expr {
+                Some(expr) => py_expr(expr, false),
+                None => "None".to_owned(),
+            };
+            out.push_str(&format!("{pad}{name} = {value}\n"));
+        }
+        StmtKind::Return { expr } => {
+            out.push_str(&format!("{pad}return {}\n", py_expr(expr, false)));
+        }
+        StmtKind::Call { name, args } => {
+            out.push_str(&format!("{pad}{name}({})\n", py_args(args)));
+        }
+        StmtKind::Import { .. } => {}
+        StmtKind::Fn {
+            name, params, body, ..
+        } => {
+            let mut formals = Vec::new();
+            for param in params {
+                if let Some(default) = &param.default {
+                    formals.push(format!("{}={}", param.name, py_expr(default, false)));
+                } else if param.optional {
+                    formals.push(format!("{}=None", param.name));
+                } else {
+                    formals.push(param.name.clone());
+                }
+            }
+            out.push_str(&format!("{pad}def {name}({}):\n", formals.join(", ")));
+            if body.is_empty() {
+                out.push_str(&pad);
+                out.push_str("    pass\n");
+            }
+            for stmt in body {
+                push_stmt(out, used, stmt, indent + 1);
+            }
         }
         StmtKind::Assign { name, expr } => {
             out.push_str(&format!("{pad}{name} = {}\n", py_expr(expr, false)));
@@ -321,6 +375,8 @@ fn py_expr(expr: &Expr, secret: bool) -> String {
     }
     match expr {
         Expr::Int { value, .. } => value.to_string(),
+        Expr::Null { .. } => "None".to_owned(),
+        Expr::Call { name, args, .. } => format!("{name}({})", py_args(args)),
         Expr::Bool { value, .. } => {
             if *value {
                 "True".to_owned()
@@ -338,6 +394,13 @@ fn py_expr(expr: &Expr, secret: bool) -> String {
         }
         _ => "None".to_owned(),
     }
+}
+
+fn py_args(args: &[Expr]) -> String {
+    args.iter()
+        .map(|arg| py_expr(arg, false))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn env_name(expr: &Expr) -> Option<&str> {
@@ -368,6 +431,18 @@ fn py_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_becomes_a_python_def() {
+        let python = emit_python(
+            "fn greet($name)\n  return $name\nend\nprint greet(\"Ada\")\n",
+            "KDE",
+        )
+        .unwrap();
+        assert!(python.contains("def greet(name):"));
+        assert!(python.contains("return name"));
+        assert!(python.contains("print(greet('Ada'))"));
+    }
 
     #[test]
     fn browser_desktop_and_window_scripts_emit_only_their_helpers() {

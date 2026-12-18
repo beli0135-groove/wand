@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use wand_desktop::{parse_chord, parse_key};
-use wand_syntax::{BinOp, Expr as AstExpr, Part as AstPart, Script, Stmt, StmtKind, UnaryOp};
+use wand_syntax::{
+    BinOp, Expr as AstExpr, Part as AstPart, Script, Stmt, StmtKind, UnaryOp, is_builtin,
+};
 
 use crate::Span;
 use crate::error::CheckError;
 use crate::op::{
-    CodeExpr, Expr, KbType, MouseClick, MouseDrag, MouseMove, MouseScroll, Op, OpKind, Part,
-    Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead,
+    CodeExpr, Expr, Function, KbType, MouseClick, MouseDrag, MouseMove, MouseScroll, Op, OpKind,
+    Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead,
     WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
 };
 
@@ -18,23 +20,144 @@ enum Ty {
     Str,
     List,
     Map,
+    Null,
     Any,
 }
 
+struct Sigs {
+    params: HashMap<String, Vec<Param>>,
+}
+
 pub fn lower(script: &Script) -> Result<Program, CheckError> {
+    let mut sigs = Sigs {
+        params: HashMap::new(),
+    };
+    for stmt in &script.stmts {
+        if let StmtKind::Fn { name, params, .. } = &stmt.kind {
+            register_fn(stmt.span.clone(), name, params, &mut sigs)?;
+        }
+    }
     let mut env = HashMap::<String, Ty>::new();
-    let ops = lower_stmts(&script.stmts, &mut env, false)?;
-    Ok(Program { ops })
+    let mut locals = Vec::new();
+    let mut ops = Vec::new();
+    let mut functions = Vec::new();
+    for stmt in &script.stmts {
+        match &stmt.kind {
+            StmtKind::Local { name, expr } => {
+                let ty = match expr {
+                    Some(expr) => expr_ty(expr, &env, &sigs)?,
+                    None => Ty::Null,
+                };
+                let lowered = expr.as_ref().map(lower_expr).transpose()?;
+                env.insert(name.clone(), ty);
+                locals.push(Op {
+                    span: stmt.span.clone(),
+                    kind: OpKind::Local {
+                        name: name.clone(),
+                        expr: lowered,
+                    },
+                });
+            }
+            StmtKind::Fn {
+                name, params, body, ..
+            } => {
+                let mut fn_env = env.clone();
+                for param in params {
+                    fn_env.insert(param.name.clone(), Ty::Any);
+                }
+                let mut returns = None;
+                let body = lower_stmts(body, &mut fn_env, false, true, &sigs, &mut returns)?;
+                let _ = returns;
+                functions.push(Function {
+                    span: stmt.span.clone(),
+                    name: name.clone(),
+                    params: sigs.params[name].clone(),
+                    body,
+                });
+                let _ = params;
+            }
+            _ => {
+                let kind = lower_stmt(stmt, &mut env, false, false, &sigs, &mut None)?;
+                ops.push(Op {
+                    span: stmt.span.clone(),
+                    kind,
+                });
+            }
+        }
+    }
+    locals.append(&mut ops);
+    Ok(Program {
+        ops: locals,
+        functions,
+    })
+}
+
+fn register_fn(
+    span: Span,
+    name: &str,
+    params: &[wand_syntax::Param],
+    sigs: &mut Sigs,
+) -> Result<(), CheckError> {
+    if is_builtin(name) || matches!(name, "true" | "false" | "null" | "now") {
+        return Err(CheckError::new(
+            span,
+            format!("{name} is not a function name"),
+        ));
+    }
+    if sigs.params.contains_key(name) {
+        return Err(CheckError::new(
+            span,
+            format!("function {name} is already defined"),
+        ));
+    }
+    let mut seen = HashMap::<String, ()>::new();
+    let mut lowered = Vec::new();
+    for param in params {
+        if seen.insert(param.name.clone(), ()).is_some() {
+            return Err(CheckError::new(
+                span.clone(),
+                format!("parameter ${} is repeated", param.name),
+            ));
+        }
+        if let Some(default) = &param.default {
+            require_literal(default)?;
+        }
+        let default = param.default.as_ref().map(lower_expr).transpose()?;
+        lowered.push(Param {
+            name: param.name.clone(),
+            by_ref: param.by_ref,
+            optional: param.optional,
+            default,
+        });
+    }
+    sigs.params.insert(name.to_owned(), lowered);
+    Ok(())
+}
+
+fn require_literal(expr: &AstExpr) -> Result<(), CheckError> {
+    let ok = match expr {
+        AstExpr::Int { .. } | AstExpr::Bool { .. } | AstExpr::Null { .. } => true,
+        AstExpr::String { parts, .. } => parts.iter().all(|part| matches!(part, AstPart::Lit(_))),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CheckError::new(expr.span(), "default must be a literal"))
+    }
 }
 
 fn lower_stmts(
     stmts: &[Stmt],
     env: &mut HashMap<String, Ty>,
     in_loop: bool,
+    in_fn: bool,
+    sigs: &Sigs,
+    returns: &mut Option<Ty>,
 ) -> Result<Vec<Op>, CheckError> {
     let mut ops = Vec::with_capacity(stmts.len());
     for stmt in stmts {
-        let kind = lower_stmt(stmt, env, in_loop)?;
+        let kind = lower_stmt(stmt, env, in_loop, in_fn, sigs, returns)?;
         ops.push(Op {
             span: stmt.span.clone(),
             kind,
@@ -47,10 +170,13 @@ fn lower_stmt(
     stmt: &Stmt,
     env: &mut HashMap<String, Ty>,
     in_loop: bool,
+    in_fn: bool,
+    sigs: &Sigs,
+    returns: &mut Option<Ty>,
 ) -> Result<OpKind, CheckError> {
     Ok(match &stmt.kind {
         StmtKind::Assign { name, expr } => {
-            let ty = expr_ty(expr, env)?;
+            let ty = expr_ty(expr, env, sigs)?;
             let lowered = lower_expr(expr)?;
             env.insert(name.clone(), ty);
             OpKind::Assign {
@@ -59,11 +185,77 @@ fn lower_stmt(
             }
         }
         StmtKind::Sleep { dur } => OpKind::Sleep { dur: *dur },
-        StmtKind::Log { expr } => {
-            let _ = expr_ty(expr, env)?;
+        StmtKind::Log { expr, file } => {
+            let _ = expr_ty(expr, env, sigs)?;
+            let file = file
+                .as_ref()
+                .map(|expr| text_expr(expr, env, sigs))
+                .transpose()?;
             OpKind::Log {
                 expr: lower_expr(expr)?,
+                file,
             }
+        }
+        StmtKind::Print { expr } => {
+            let _ = expr_ty(expr, env, sigs)?;
+            OpKind::Print {
+                expr: lower_expr(expr)?,
+            }
+        }
+        StmtKind::Printf { format, args } => {
+            check_printf(format, args, env, sigs)?;
+            OpKind::Printf {
+                format: text_expr(format, env, sigs)?,
+                args: args.iter().map(lower_expr).collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        StmtKind::Local { .. } => {
+            return Err(CheckError::new(
+                stmt.span.clone(),
+                "local must appear before functions",
+            ));
+        }
+        StmtKind::Return { expr } => {
+            if !in_fn {
+                return Err(CheckError::new(
+                    stmt.span.clone(),
+                    "return is outside a function",
+                ));
+            }
+            let ty = expr_ty(expr, env, sigs)?;
+            match returns {
+                None => *returns = Some(ty),
+                Some(prev) if *prev == ty || *prev == Ty::Any || ty == Ty::Any => {
+                    if *prev == Ty::Any {
+                        *returns = Some(ty);
+                    }
+                }
+                Some(_) => {
+                    return Err(CheckError::new(stmt.span.clone(), "return types differ"));
+                }
+            }
+            OpKind::Return {
+                expr: lower_expr(expr)?,
+            }
+        }
+        StmtKind::Call { name, args } => {
+            let lowered = call_args(name, args, stmt.span.clone(), env, sigs)?;
+            OpKind::Call {
+                name: name.clone(),
+                args: lowered,
+            }
+        }
+        StmtKind::Import { .. } => {
+            return Err(CheckError::new(
+                stmt.span.clone(),
+                "import must be at the top level",
+            ));
+        }
+        StmtKind::Fn { .. } => {
+            return Err(CheckError::new(
+                stmt.span.clone(),
+                "fn must be at the top level",
+            ));
         }
         StmtKind::Exit { code } => OpKind::Exit {
             code: match code {
@@ -77,33 +269,33 @@ fn lower_stmt(
         StmtKind::WebOpen(open) => OpKind::WebOpen(WebOpen {
             browser: open.browser.clone(),
             headless: open.headless,
-            profile: optional_text(open.profile.as_ref(), env)?,
-            attach: optional_text(open.attach.as_ref(), env)?,
+            profile: optional_text(open.profile.as_ref(), env, sigs)?,
+            attach: optional_text(open.attach.as_ref(), env, sigs)?,
         }),
         StmtKind::WebClose => OpKind::WebClose,
         StmtKind::WebGoto(goto) => OpKind::WebGoto(WebGoto {
-            url: text_expr(&goto.url, env)?,
+            url: text_expr(&goto.url, env, sigs)?,
             wait: goto.wait,
         }),
         StmtKind::WebClick(click) => OpKind::WebClick(WebClick {
-            selector: text_expr(&click.selector, env)?,
+            selector: text_expr(&click.selector, env, sigs)?,
             button: click.button,
             count: click.count,
             timeout: click.timeout,
         }),
         StmtKind::WebFill(fill) => OpKind::WebFill(WebFill {
-            selector: text_expr(&fill.selector, env)?,
-            text: text_expr(&fill.text, env)?,
+            selector: text_expr(&fill.selector, env, sigs)?,
+            text: text_expr(&fill.text, env, sigs)?,
             secret: fill.secret,
             timeout: fill.timeout,
         }),
         StmtKind::WebWait(wait) => OpKind::WebWait(WebWait {
-            selector: text_expr(&wait.selector, env)?,
+            selector: text_expr(&wait.selector, env, sigs)?,
             state: wait.state,
             timeout: wait.timeout,
         }),
         StmtKind::WebRead(read) => {
-            let selector = text_expr(&read.selector, env)?;
+            let selector = text_expr(&read.selector, env, sigs)?;
             env.insert(read.into.clone(), Ty::Str);
             OpKind::WebRead(WebRead {
                 selector,
@@ -113,14 +305,14 @@ fn lower_stmt(
             })
         }
         StmtKind::WebSelect(select) => OpKind::WebSelect(WebSelect {
-            selector: text_expr(&select.selector, env)?,
-            value: text_expr(&select.value, env)?,
+            selector: text_expr(&select.selector, env, sigs)?,
+            value: text_expr(&select.value, env, sigs)?,
             by: select.by,
             timeout: select.timeout,
         }),
         StmtKind::WebType(typed) => OpKind::WebType(WebType {
-            selector: text_expr(&typed.selector, env)?,
-            text: text_expr(&typed.text, env)?,
+            selector: text_expr(&typed.selector, env, sigs)?,
+            text: text_expr(&typed.text, env, sigs)?,
             delay: typed.delay,
         }),
         StmtKind::WebPress(press) => {
@@ -133,64 +325,64 @@ fn lower_stmt(
             }
             OpKind::WebPress(WebPress {
                 key: press.key.clone(),
-                selector: optional_text(press.selector.as_ref(), env)?,
+                selector: optional_text(press.selector.as_ref(), env, sigs)?,
             })
         }
         StmtKind::WebScreenshot(shot) => OpKind::WebScreenshot(WebScreenshot {
-            path: text_expr(&shot.path, env)?,
-            selector: optional_text(shot.selector.as_ref(), env)?,
+            path: text_expr(&shot.path, env, sigs)?,
+            selector: optional_text(shot.selector.as_ref(), env, sigs)?,
         }),
         StmtKind::WebEval(eval) => {
             if let Some(name) = &eval.into {
                 env.insert(name.clone(), Ty::Str);
             }
             OpKind::WebEval(WebEval {
-                source: text_expr(&eval.source, env)?,
+                source: text_expr(&eval.source, env, sigs)?,
                 into: eval.into.clone(),
             })
         }
         StmtKind::WebMove(mv) => OpKind::WebMove(WebMove {
-            selector: text_expr(&mv.selector, env)?,
+            selector: text_expr(&mv.selector, env, sigs)?,
             human: mv.human,
             offset: match &mv.offset {
-                Some((x, y)) => Some((number_expr(x, env)?, number_expr(y, env)?)),
+                Some((x, y)) => Some((number_expr(x, env, sigs)?, number_expr(y, env, sigs)?)),
                 None => None,
             },
         }),
         StmtKind::WebBringToFront => OpKind::WebBringToFront,
         StmtKind::MouseMove(mv) => OpKind::MouseMove(MouseMove {
-            x: number_expr(&mv.x, env)?,
-            y: number_expr(&mv.y, env)?,
+            x: number_expr(&mv.x, env, sigs)?,
+            y: number_expr(&mv.y, env, sigs)?,
             relative: mv.relative,
             human: mv.human,
             dur: mv.dur,
         }),
         StmtKind::MouseDrag(drag) => OpKind::MouseDrag(MouseDrag {
-            x1: number_expr(&drag.x1, env)?,
-            y1: number_expr(&drag.y1, env)?,
-            x2: number_expr(&drag.x2, env)?,
-            y2: number_expr(&drag.y2, env)?,
+            x1: number_expr(&drag.x1, env, sigs)?,
+            y1: number_expr(&drag.y1, env, sigs)?,
+            x2: number_expr(&drag.x2, env, sigs)?,
+            y2: number_expr(&drag.y2, env, sigs)?,
             dur: drag.dur,
             human: drag.human,
         }),
         StmtKind::MouseScroll(scroll) => OpKind::MouseScroll(MouseScroll {
-            dy: number_expr(&scroll.dy, env)?,
+            dy: number_expr(&scroll.dy, env, sigs)?,
             dx: scroll
                 .dx
                 .as_ref()
-                .map(|dx| number_expr(dx, env))
+                .map(|dx| number_expr(dx, env, sigs))
                 .transpose()?,
         }),
         StmtKind::MouseClick(click) => OpKind::MouseClick(MouseClick {
             at: match &click.at {
-                Some((x, y)) => Some((number_expr(x, env)?, number_expr(y, env)?)),
+                Some((x, y)) => Some((number_expr(x, env, sigs)?, number_expr(y, env, sigs)?)),
                 None => None,
             },
             button: click.button,
             count: click.count,
         }),
         StmtKind::KbType(typed) => OpKind::KbType(KbType {
-            text: text_expr(&typed.text, env)?,
+            text: text_expr(&typed.text, env, sigs)?,
             delay: typed.delay,
         }),
         StmtKind::KbKey { key } => {
@@ -209,11 +401,11 @@ fn lower_stmt(
             else_body,
             ..
         } => {
-            expect_ty(cond, env, Ty::Bool, "condition must be a bool")?;
+            expect_ty(cond, env, sigs, Ty::Bool, "condition must be a bool")?;
             let mut then_env = env.clone();
-            let then_ops = lower_stmts(then_body, &mut then_env, in_loop)?;
+            let then_ops = lower_stmts(then_body, &mut then_env, in_loop, in_fn, sigs, returns)?;
             let mut else_env = env.clone();
-            let else_ops = lower_stmts(else_body, &mut else_env, in_loop)?;
+            let else_ops = lower_stmts(else_body, &mut else_env, in_loop, in_fn, sigs, returns)?;
             merge_envs(env, &then_env, &else_env, stmt.span.clone())?;
             OpKind::If {
                 cond: lower_expr(cond)?,
@@ -224,12 +416,12 @@ fn lower_stmt(
         StmtKind::RepeatCount {
             count, index, body, ..
         } => {
-            expect_ty(count, env, Ty::Int, "repeat count must be an integer")?;
+            expect_ty(count, env, sigs, Ty::Int, "repeat count must be an integer")?;
             let mut body_env = env.clone();
             if let Some(name) = index {
                 body_env.insert(name.clone(), Ty::Int);
             }
-            let body_ops = lower_stmts(body, &mut body_env, true)?;
+            let body_ops = lower_stmts(body, &mut body_env, true, in_fn, sigs, returns)?;
             adopt_new(env, &body_env);
             OpKind::RepeatCount {
                 count: lower_expr(count)?,
@@ -238,9 +430,9 @@ fn lower_stmt(
             }
         }
         StmtKind::RepeatWhile { cond, body, .. } => {
-            expect_ty(cond, env, Ty::Bool, "condition must be a bool")?;
+            expect_ty(cond, env, sigs, Ty::Bool, "condition must be a bool")?;
             let mut body_env = env.clone();
-            let body_ops = lower_stmts(body, &mut body_env, true)?;
+            let body_ops = lower_stmts(body, &mut body_env, true, in_fn, sigs, returns)?;
             adopt_new(env, &body_env);
             OpKind::RepeatWhile {
                 cond: lower_expr(cond)?,
@@ -263,9 +455,9 @@ fn lower_stmt(
             ));
         }
         StmtKind::Assert { cond, message } => {
-            expect_ty(cond, env, Ty::Bool, "condition must be a bool")?;
+            expect_ty(cond, env, sigs, Ty::Bool, "condition must be a bool")?;
             let message = match message {
-                Some(message) => Some(text_expr(message, env)?),
+                Some(message) => Some(text_expr(message, env, sigs)?),
                 None => None,
             };
             OpKind::Assert {
@@ -274,8 +466,8 @@ fn lower_stmt(
             }
         }
         StmtKind::SaveText { path, text, append } => OpKind::SaveText {
-            path: text_expr(path, env)?,
-            text: text_expr(text, env)?,
+            path: text_expr(path, env, sigs)?,
+            text: text_expr(text, env, sigs)?,
             append: *append,
         },
         StmtKind::SaveCsv {
@@ -284,12 +476,12 @@ fn lower_stmt(
             header,
             append,
         } => {
-            expect_ty(row, env, Ty::List, "csv row must be a list")?;
+            expect_ty(row, env, sigs, Ty::List, "csv row must be a list")?;
             if let Some(header) = header {
-                expect_ty(header, env, Ty::List, "csv header must be a list")?;
+                expect_ty(header, env, sigs, Ty::List, "csv header must be a list")?;
             }
             OpKind::SaveCsv {
-                path: text_expr(path, env)?,
+                path: text_expr(path, env, sigs)?,
                 row: lower_expr(row)?,
                 header: header.as_ref().map(lower_expr).transpose()?,
                 append: *append,
@@ -300,9 +492,9 @@ fn lower_stmt(
             value,
             append,
         } => {
-            let _ = expr_ty(value, env)?;
+            let _ = expr_ty(value, env, sigs)?;
             OpKind::SaveJson {
-                path: text_expr(path, env)?,
+                path: text_expr(path, env, sigs)?,
                 value: lower_expr(value)?,
                 append: *append,
             }
@@ -313,10 +505,10 @@ fn lower_stmt(
             pid,
             into,
         } => {
-            let title = text_expr(title, env)?;
-            let class = optional_text(class.as_ref(), env)?;
+            let title = text_expr(title, env, sigs)?;
+            let class = optional_text(class.as_ref(), env, sigs)?;
             let pid = match pid {
-                Some(pid) => Some(number_expr(pid, env)?),
+                Some(pid) => Some(number_expr(pid, env, sigs)?),
                 None => None,
             };
             env.insert(into.clone(), Ty::Map);
@@ -328,7 +520,7 @@ fn lower_stmt(
             }
         }
         StmtKind::WinActivate { target, timeout } => {
-            let ty = expr_ty(target, env)?;
+            let ty = expr_ty(target, env, sigs)?;
             if !matches!(ty, Ty::Str | Ty::Map | Ty::Any) {
                 return Err(CheckError::new(
                     target.span(),
@@ -346,8 +538,8 @@ fn lower_stmt(
             timeout,
             into,
         } => {
-            let title = text_expr(title, env)?;
-            let class = optional_text(class.as_ref(), env)?;
+            let title = text_expr(title, env, sigs)?;
+            let class = optional_text(class.as_ref(), env, sigs)?;
             if let Some(name) = into {
                 env.insert(name.clone(), Ty::Map);
             }
@@ -369,19 +561,19 @@ fn lower_stmt(
             OpKind::WinList { into: into.clone() }
         }
         StmtKind::WinClose { target } => {
-            expect_window(target, env)?;
+            expect_window(target, env, sigs)?;
             OpKind::WinClose {
                 target: lower_expr(target)?,
             }
         }
         StmtKind::WinMinimize { target } => {
-            expect_window(target, env)?;
+            expect_window(target, env, sigs)?;
             OpKind::WinMinimize {
                 target: lower_expr(target)?,
             }
         }
         StmtKind::WinGuard(guard) => {
-            expect_window(&guard.target, env)?;
+            expect_window(&guard.target, env, sigs)?;
             OpKind::WinGuard(WinGuard {
                 target: lower_expr(&guard.target)?,
                 mode: match guard.mode {
@@ -396,8 +588,12 @@ fn lower_stmt(
     })
 }
 
-fn expect_window(target: &AstExpr, env: &mut HashMap<String, Ty>) -> Result<(), CheckError> {
-    let ty = expr_ty(target, env)?;
+fn expect_window(
+    target: &AstExpr,
+    env: &mut HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<(), CheckError> {
+    let ty = expr_ty(target, env, sigs)?;
     if !matches!(ty, Ty::Str | Ty::Map | Ty::Any) {
         return Err(CheckError::new(
             target.span(),
@@ -451,23 +647,25 @@ fn adopt_new(env: &mut HashMap<String, Ty>, body: &HashMap<String, Ty>) {
 fn optional_text(
     expr: Option<&AstExpr>,
     env: &HashMap<String, Ty>,
+    sigs: &Sigs,
 ) -> Result<Option<Expr>, CheckError> {
-    expr.map(|expr| text_expr(expr, env)).transpose()
+    expr.map(|expr| text_expr(expr, env, sigs)).transpose()
 }
 
-fn text_expr(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Expr, CheckError> {
-    let ty = expr_ty(expr, env)?;
-    if matches!(ty, Ty::Int | Ty::Bool | Ty::Str | Ty::Any) {
+fn text_expr(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Expr, CheckError> {
+    let ty = expr_ty(expr, env, sigs)?;
+    if matches!(ty, Ty::Int | Ty::Bool | Ty::Str | Ty::Null | Ty::Any) {
         lower_expr(expr)
     } else {
         Err(CheckError::new(expr.span(), "expected text"))
     }
 }
 
-fn number_expr(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Expr, CheckError> {
+fn number_expr(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Expr, CheckError> {
     expect_ty(
         expr,
         env,
+        sigs,
         Ty::Int,
         "non-integer value used where a number is required",
     )?;
@@ -477,10 +675,11 @@ fn number_expr(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Expr, CheckE
 fn expect_ty(
     expr: &AstExpr,
     env: &HashMap<String, Ty>,
+    sigs: &Sigs,
     expected: Ty,
     message: &str,
 ) -> Result<(), CheckError> {
-    let ty = expr_ty(expr, env)?;
+    let ty = expr_ty(expr, env, sigs)?;
     if ty == expected || ty == Ty::Any {
         Ok(())
     } else {
@@ -504,7 +703,7 @@ fn require_ty(
     }
 }
 
-fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> {
+fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Ty, CheckError> {
     match expr {
         AstExpr::Int { .. } => Ok(Ty::Int),
         AstExpr::Bool { .. } => Ok(Ty::Bool),
@@ -520,7 +719,7 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> 
                     }
                     AstPart::Env { .. } => {}
                     AstPart::Group(inner) => {
-                        let _ = expr_ty(inner, env)?;
+                        let _ = expr_ty(inner, env, sigs)?;
                     }
                 }
             }
@@ -536,19 +735,24 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> 
         }
         AstExpr::List { items, .. } => {
             for item in items {
-                let _ = expr_ty(item, env)?;
+                let _ = expr_ty(item, env, sigs)?;
             }
             Ok(Ty::List)
         }
         AstExpr::Map { entries, .. } => {
             for (_, value) in entries {
-                let _ = expr_ty(value, env)?;
+                let _ = expr_ty(value, env, sigs)?;
             }
             Ok(Ty::Map)
         }
         AstExpr::Now { .. } => Ok(Ty::Str),
+        AstExpr::Null { .. } => Ok(Ty::Null),
+        AstExpr::Call { name, args, span } => {
+            let _ = call_args(name, args, span.clone(), env, sigs)?;
+            Ok(Ty::Any)
+        }
         AstExpr::Field { base, field, .. } => {
-            let base_ty = expr_ty(base, env)?;
+            let base_ty = expr_ty(base, env, sigs)?;
             if !matches!(base_ty, Ty::Map | Ty::Any) {
                 return Err(CheckError::new(base.span(), "field access needs a map"));
             }
@@ -559,7 +763,7 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> 
             })
         }
         AstExpr::Unary { op, expr, .. } => {
-            let ty = expr_ty(expr, env)?;
+            let ty = expr_ty(expr, env, sigs)?;
             match op {
                 UnaryOp::Not => {
                     if matches!(ty, Ty::Bool | Ty::Any) {
@@ -572,7 +776,7 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> 
         }
         AstExpr::Binary {
             op, left, right, ..
-        } => binary_ty(*op, left, right, env),
+        } => binary_ty(*op, left, right, env, sigs),
     }
 }
 
@@ -581,12 +785,14 @@ fn binary_ty(
     left: &AstExpr,
     right: &AstExpr,
     env: &HashMap<String, Ty>,
+    sigs: &Sigs,
 ) -> Result<Ty, CheckError> {
-    let left_ty = expr_ty(left, env)?;
-    let right_ty = expr_ty(right, env)?;
+    let left_ty = expr_ty(left, env, sigs)?;
+    let right_ty = expr_ty(right, env, sigs)?;
     let numeric = matches!(left_ty, Ty::Int | Ty::Any) && matches!(right_ty, Ty::Int | Ty::Any);
     match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+        BinOp::Add => add_ty(left, right, left_ty, right_ty),
+        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
             if numeric {
                 Ok(Ty::Int)
             } else {
@@ -629,6 +835,165 @@ fn binary_ty(
     }
 }
 
+fn add_ty(left: &AstExpr, right: &AstExpr, left_ty: Ty, right_ty: Ty) -> Result<Ty, CheckError> {
+    let span = left.span().start..right.span().end;
+    let bad = |ty: Ty| matches!(ty, Ty::Bool | Ty::Null | Ty::List | Ty::Map);
+    if bad(left_ty) || bad(right_ty) {
+        let message =
+            if matches!(left_ty, Ty::Bool | Ty::Null) || matches!(right_ty, Ty::Bool | Ty::Null) {
+                "null, true, and false cannot be used with +"
+            } else {
+                "+ expects a number or text"
+            };
+        return Err(CheckError::new(span, message));
+    }
+    if matches!(left_ty, Ty::Int) && matches!(right_ty, Ty::Int) {
+        return Ok(Ty::Int);
+    }
+    if let (Some(_), Some(_)) = (literal_number(left), literal_number(right)) {
+        return Ok(Ty::Int);
+    }
+    if non_numeric_text(left) || non_numeric_text(right) {
+        return Ok(Ty::Str);
+    }
+    if matches!(left_ty, Ty::Int | Ty::Str | Ty::Any)
+        && matches!(right_ty, Ty::Int | Ty::Str | Ty::Any)
+    {
+        Ok(Ty::Any)
+    } else {
+        Err(CheckError::new(span, "+ expects a number or text"))
+    }
+}
+
+fn literal_number(expr: &AstExpr) -> Option<i64> {
+    match expr {
+        AstExpr::Int { value, .. } => Some(*value),
+        AstExpr::String { parts, .. } => {
+            let text = literal_text(parts)?;
+            numeric_text(&text)
+        }
+        _ => None,
+    }
+}
+
+fn non_numeric_text(expr: &AstExpr) -> bool {
+    match expr {
+        AstExpr::String { parts, .. } => match literal_text(parts) {
+            Some(text) => numeric_text(&text).is_none(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn literal_text(parts: &[AstPart]) -> Option<String> {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            AstPart::Lit(lit) => text.push_str(lit),
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
+fn numeric_text(text: &str) -> Option<i64> {
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    if neg {
+        value.checked_neg()
+    } else {
+        Some(value)
+    }
+}
+
+fn call_args(
+    name: &str,
+    args: &[AstExpr],
+    span: Span,
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<Vec<Expr>, CheckError> {
+    let Some(params) = sigs.params.get(name) else {
+        return Err(CheckError::new(span, format!("unknown function {name}")));
+    };
+    let min = params
+        .iter()
+        .rposition(|param| param.default.is_none() && !param.optional)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    if args.len() < min {
+        return Err(CheckError::new(span, "too few arguments"));
+    }
+    if args.len() > params.len() {
+        return Err(CheckError::new(span, "too many arguments"));
+    }
+    let mut lowered = Vec::new();
+    for (arg, param) in args.iter().zip(params.iter()) {
+        if param.by_ref && !matches!(arg, AstExpr::Var { .. }) {
+            return Err(CheckError::new(
+                arg.span(),
+                format!("reference parameter ${} needs a variable", param.name),
+            ));
+        }
+        let _ = expr_ty(arg, env, sigs)?;
+        lowered.push(lower_expr(arg)?);
+    }
+    Ok(lowered)
+}
+
+fn check_printf(
+    format: &AstExpr,
+    args: &[AstExpr],
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<(), CheckError> {
+    for arg in args {
+        let _ = expr_ty(arg, env, sigs)?;
+    }
+    let AstExpr::String { parts, span } = format else {
+        let _ = expr_ty(format, env, sigs)?;
+        return Ok(());
+    };
+    let Some(text) = literal_text(parts) else {
+        let _ = expr_ty(format, env, sigs)?;
+        return Ok(());
+    };
+    let mut needed = 0usize;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('%') => {}
+            Some('s') => needed += 1,
+            Some(other) => {
+                return Err(CheckError::new(
+                    span.clone(),
+                    format!("unknown printf conversion %{other}"),
+                ));
+            }
+            None => {
+                return Err(CheckError::new(span.clone(), "printf ends with %"));
+            }
+        }
+    }
+    if needed != args.len() {
+        return Err(CheckError::new(
+            span.clone(),
+            "printf has the wrong number of arguments",
+        ));
+    }
+    Ok(())
+}
+
 fn known(name: &str, span: Span, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> {
     env.get(name)
         .copied()
@@ -668,6 +1033,11 @@ fn lower_expr(expr: &AstExpr) -> Result<Expr, CheckError> {
             Expr::Map(lowered)
         }
         AstExpr::Now { .. } => Expr::Now,
+        AstExpr::Null { .. } => Expr::Null,
+        AstExpr::Call { name, args, .. } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(lower_expr).collect::<Result<Vec<_>, _>>()?,
+        },
         AstExpr::Field { base, field, .. } => Expr::Field {
             base: Box::new(lower_expr(base)?),
             field: field.clone(),

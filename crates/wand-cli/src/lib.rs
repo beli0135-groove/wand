@@ -15,7 +15,7 @@ use wand_desktop::{
 };
 use wand_ir::lower;
 use wand_runtime::{Env, execute};
-use wand_syntax::{expand_includes, format_source, parse};
+use wand_syntax::{expand_imports, expand_includes, format_source, parse};
 use wand_window::{
     EwmhWindow, GnomeWindow, HyprlandWindow, KwinWindow, MockWindow, SwayWindow, WindowBackendKind,
     WindowSession, select_window_backend,
@@ -166,7 +166,7 @@ fn run_file(file: &Path, backend: BackendArg, dry_run: bool) -> Result<i32, Stri
     }
     .map_err(|err| render_error(&file.display().to_string(), &source, err.span, &err.message))?;
     for line in &outcome.logs {
-        eprintln!("{line}");
+        println!("{line}");
     }
     if dry_run {
         for line in &outcome.trace {
@@ -342,7 +342,11 @@ fn emit_file(file: &Path, output: Option<&Path>) -> Result<i32, String> {
 
 fn load_checked(file: &Path) -> Result<(String, wand_ir::Program), String> {
     let raw = fs::read_to_string(file).map_err(|err| format!("{}: {err}", file.display()))?;
-    let (name, source) = match expand_includes(&raw, file) {
+    let included = match expand_includes(&raw, file) {
+        Ok(source) => source,
+        Err(err) => return Err(render_errors(&err.name, &err.source, &err.errors)),
+    };
+    let (name, source) = match expand_imports(&included, file) {
         Ok(source) => (file.display().to_string(), source),
         Err(err) => return Err(render_errors(&err.name, &err.source, &err.errors)),
     };

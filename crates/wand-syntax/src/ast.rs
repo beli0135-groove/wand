@@ -119,6 +119,14 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Null {
+        span: Span,
+    },
+    Call {
+        span: Span,
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 impl Expr {
@@ -134,9 +142,19 @@ impl Expr {
             | Self::Now { span }
             | Self::Field { span, .. }
             | Self::Unary { span, .. }
-            | Self::Binary { span, .. } => span.clone(),
+            | Self::Binary { span, .. }
+            | Self::Null { span }
+            | Self::Call { span, .. } => span.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub by_ref: bool,
+    pub optional: bool,
+    pub default: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +311,35 @@ pub enum StmtKind {
     },
     Log {
         expr: Expr,
+        file: Option<Expr>,
+    },
+    Print {
+        expr: Expr,
+    },
+    Printf {
+        format: Expr,
+        args: Vec<Expr>,
+    },
+    Local {
+        name: String,
+        expr: Option<Expr>,
+    },
+    Return {
+        expr: Expr,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Import {
+        path: String,
+    },
+    Fn {
+        name: String,
+        params: Vec<Param>,
+        body: Vec<Stmt>,
+        end_leading: Vec<String>,
+        end_trailing: Option<String>,
     },
     Exit {
         code: CodeExpr,

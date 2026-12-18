@@ -31,6 +31,11 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Null,
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +192,25 @@ pub enum OpKind {
     },
     Log {
         expr: Expr,
+        file: Option<Expr>,
+    },
+    Print {
+        expr: Expr,
+    },
+    Printf {
+        format: Expr,
+        args: Vec<Expr>,
+    },
+    Local {
+        name: String,
+        expr: Option<Expr>,
+    },
+    Return {
+        expr: Expr,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
     },
     Exit {
         code: CodeExpr,
@@ -290,13 +314,34 @@ pub struct Op {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub by_ref: bool,
+    pub optional: bool,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub span: Span,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub body: Vec<Op>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub ops: Vec<Op>,
+    pub functions: Vec<Function>,
 }
 
 impl Program {
+    fn any(&self, pred: impl Fn(&OpKind) -> bool + Copy) -> bool {
+        ops_any(&self.ops, pred) || self.functions.iter().any(|func| ops_any(&func.body, pred))
+    }
+
     pub fn needs_desktop(&self) -> bool {
-        ops_any(&self.ops, |kind| {
+        self.any(|kind| {
             matches!(
                 kind,
                 OpKind::MouseMove(_)
@@ -311,7 +356,7 @@ impl Program {
     }
 
     pub fn needs_browser(&self) -> bool {
-        ops_any(&self.ops, |kind| {
+        self.any(|kind| {
             matches!(
                 kind,
                 OpKind::WebOpen(_)
@@ -333,7 +378,7 @@ impl Program {
     }
 
     pub fn needs_windows(&self) -> bool {
-        ops_any(&self.ops, |kind| {
+        self.any(|kind| {
             matches!(
                 kind,
                 OpKind::WinFind { .. }

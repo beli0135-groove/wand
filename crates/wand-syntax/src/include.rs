@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::Script;
 use crate::Span;
-use crate::ast::{Stmt, StmtKind};
+use crate::ast::{Expr, Stmt, StmtKind};
 use crate::error::SyntaxError;
+use crate::fmt::format_script;
 use crate::parser::parse;
 
 #[derive(Debug)]
@@ -78,6 +80,638 @@ fn expand_file(source: &str, file: &Path, stack: &mut Vec<PathBuf>) -> Result<St
     Ok(splice(source, replacements))
 }
 
+/// Replace each top-level `import` with that file's functions.
+///
+/// File locals stay private by renaming them before the splice. A script with
+/// no import is returned unchanged.
+pub fn expand_imports(source: &str, file: &Path) -> Result<String, ExpandError> {
+    let mut stack = Vec::new();
+    let mut next_id = 0usize;
+    rewrite_imports(source, file, &mut stack, &mut next_id)
+}
+
+fn rewrite_imports(
+    source: &str,
+    file: &Path,
+    stack: &mut Vec<PathBuf>,
+    next_id: &mut usize,
+) -> Result<String, ExpandError> {
+    let script = match parse(source) {
+        Ok(script) => script,
+        Err(errors) => {
+            return Err(ExpandError {
+                name: file.display().to_string(),
+                source: source.to_owned(),
+                errors,
+            });
+        }
+    };
+    let imports = top_imports(&script);
+    if imports.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let here = normalize(file);
+    if stack.iter().any(|item| item == &here) {
+        let (span, _) = &imports[0];
+        return Err(ExpandError {
+            name: file.display().to_string(),
+            source: source.to_owned(),
+            errors: vec![SyntaxError::new(
+                span.clone(),
+                format!("import cycle on {}", here.display()),
+            )],
+        });
+    }
+    stack.push(here);
+    let mut replacements = Vec::new();
+    for (span, path) in imports {
+        let resolved = resolve(file, &path);
+        let text = match fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            Err(err) => {
+                stack.pop();
+                return Err(ExpandError {
+                    name: file.display().to_string(),
+                    source: source.to_owned(),
+                    errors: vec![SyntaxError::new(span, format!("cannot read {path}: {err}"))],
+                });
+            }
+        };
+        let text = match expand_includes(&text, &resolved) {
+            Ok(text) => text,
+            Err(err) => {
+                stack.pop();
+                return Err(err);
+            }
+        };
+        let text = match rewrite_imports(&text, &resolved, stack, next_id) {
+            Ok(text) => text,
+            Err(err) => {
+                stack.pop();
+                return Err(err);
+            }
+        };
+        let imported = match parse(&text) {
+            Ok(script) => script,
+            Err(errors) => {
+                stack.pop();
+                return Err(ExpandError {
+                    name: resolved.display().to_string(),
+                    source: text,
+                    errors,
+                });
+            }
+        };
+        let id = *next_id;
+        *next_id += 1;
+        match render_import(&imported, id) {
+            Ok(chunk) => replacements.push((span, chunk)),
+            Err(err) => {
+                stack.pop();
+                return Err(ExpandError {
+                    name: file.display().to_string(),
+                    source: source.to_owned(),
+                    errors: vec![SyntaxError::new(span, err.message)],
+                });
+            }
+        }
+    }
+    stack.pop();
+    Ok(splice(source, replacements))
+}
+
+fn top_imports(script: &Script) -> Vec<(Span, String)> {
+    script
+        .stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Import { path } => Some((stmt.span.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn render_import(script: &Script, id: usize) -> Result<String, SyntaxError> {
+    let mut names = HashSet::new();
+    for stmt in &script.stmts {
+        match &stmt.kind {
+            StmtKind::Local { name, .. } => {
+                names.insert(name.clone());
+            }
+            StmtKind::Fn { .. } => {}
+            _ => {
+                return Err(SyntaxError::new(
+                    stmt.span.clone(),
+                    "import only brings in functions",
+                ));
+            }
+        }
+    }
+    let map = names
+        .into_iter()
+        .map(|name| {
+            let mangled = format!("__w{id}_{name}");
+            (name, mangled)
+        })
+        .collect::<HashMap<_, _>>();
+    let stmts = script
+        .stmts
+        .iter()
+        .map(|stmt| rewrite_stmt(stmt, &map))
+        .collect();
+    Ok(format_script(&Script {
+        stmts,
+        trailing: Vec::new(),
+    }))
+}
+
+fn rewrite_stmt(stmt: &Stmt, map: &HashMap<String, String>) -> Stmt {
+    let mut shadow = HashSet::new();
+    let kind = match &stmt.kind {
+        StmtKind::Local { name, expr } => StmtKind::Local {
+            name: renamed(name, map, &shadow),
+            expr: expr.as_ref().map(|expr| rewrite_expr(expr, map, &shadow)),
+        },
+        StmtKind::Fn {
+            name,
+            params,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            for param in params {
+                shadow.insert(param.name.clone());
+            }
+            StmtKind::Fn {
+                name: name.clone(),
+                params: params.clone(),
+                body: rewrite_stmts(body, map, &mut shadow),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        other => rewrite_kind(other, map, &mut shadow),
+    };
+    Stmt {
+        span: stmt.span.clone(),
+        leading: stmt.leading.clone(),
+        trailing: stmt.trailing.clone(),
+        kind,
+    }
+}
+
+fn rewrite_stmts(
+    stmts: &[Stmt],
+    map: &HashMap<String, String>,
+    shadow: &mut HashSet<String>,
+) -> Vec<Stmt> {
+    stmts
+        .iter()
+        .map(|stmt| {
+            let kind = rewrite_kind(&stmt.kind, map, shadow);
+            Stmt {
+                span: stmt.span.clone(),
+                leading: stmt.leading.clone(),
+                trailing: stmt.trailing.clone(),
+                kind,
+            }
+        })
+        .collect()
+}
+
+fn rewrite_kind(
+    kind: &StmtKind,
+    map: &HashMap<String, String>,
+    shadow: &mut HashSet<String>,
+) -> StmtKind {
+    match kind {
+        StmtKind::Assign { name, expr } => {
+            let expr = rewrite_expr(expr, map, shadow);
+            let name = renamed(name, map, shadow);
+            if !map.contains_key(name.as_str()) && !shadow.contains(name.as_str()) {
+                shadow.insert(name.clone());
+            }
+            if map.contains_key(name.as_str()) {
+                shadow.insert(name.clone());
+            }
+            StmtKind::Assign { name, expr }
+        }
+        StmtKind::Local { name, expr } => StmtKind::Local {
+            name: renamed(name, map, shadow),
+            expr: expr.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+        },
+        StmtKind::Return { expr } => StmtKind::Return {
+            expr: rewrite_expr(expr, map, shadow),
+        },
+        StmtKind::Call { name, args } => StmtKind::Call {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expr(arg, map, shadow))
+                .collect(),
+        },
+        StmtKind::Print { expr } => StmtKind::Print {
+            expr: rewrite_expr(expr, map, shadow),
+        },
+        StmtKind::Printf { format, args } => StmtKind::Printf {
+            format: rewrite_expr(format, map, shadow),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expr(arg, map, shadow))
+                .collect(),
+        },
+        StmtKind::Log { expr, file } => StmtKind::Log {
+            expr: rewrite_expr(expr, map, shadow),
+            file: file.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+        },
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+            else_leading,
+            else_trailing,
+            end_leading,
+            end_trailing,
+        } => {
+            let cond = rewrite_expr(cond, map, shadow);
+            let mut then_shadow = shadow.clone();
+            let mut else_shadow = shadow.clone();
+            StmtKind::If {
+                cond,
+                then_body: rewrite_stmts(then_body, map, &mut then_shadow),
+                else_body: rewrite_stmts(else_body, map, &mut else_shadow),
+                else_leading: else_leading.clone(),
+                else_trailing: else_trailing.clone(),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        StmtKind::RepeatCount {
+            count,
+            index,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            let count = rewrite_expr(count, map, shadow);
+            let mut body_shadow = shadow.clone();
+            if let Some(name) = index {
+                body_shadow.insert(name.clone());
+            }
+            StmtKind::RepeatCount {
+                count,
+                index: index.clone(),
+                body: rewrite_stmts(body, map, &mut body_shadow),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        StmtKind::RepeatWhile {
+            cond,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            let cond = rewrite_expr(cond, map, shadow);
+            let mut body_shadow = shadow.clone();
+            StmtKind::RepeatWhile {
+                cond,
+                body: rewrite_stmts(body, map, &mut body_shadow),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        StmtKind::Fn {
+            name,
+            params,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            let mut inner = shadow.clone();
+            for param in params {
+                inner.insert(param.name.clone());
+            }
+            StmtKind::Fn {
+                name: name.clone(),
+                params: params.clone(),
+                body: rewrite_stmts(body, map, &mut inner),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        StmtKind::Assert { cond, message } => StmtKind::Assert {
+            cond: rewrite_expr(cond, map, shadow),
+            message: message.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+        },
+        StmtKind::SaveText { path, text, append } => StmtKind::SaveText {
+            path: rewrite_expr(path, map, shadow),
+            text: rewrite_expr(text, map, shadow),
+            append: *append,
+        },
+        StmtKind::Exit { code } => StmtKind::Exit {
+            code: match code {
+                crate::CodeExpr::Lit(value) => crate::CodeExpr::Lit(*value),
+                crate::CodeExpr::Var { span, name } => crate::CodeExpr::Var {
+                    span: span.clone(),
+                    name: renamed(name, map, shadow),
+                },
+            },
+        },
+        StmtKind::Sleep { dur } => StmtKind::Sleep { dur: *dur },
+        StmtKind::Break => StmtKind::Break,
+        StmtKind::Include { path } => StmtKind::Include { path: path.clone() },
+        StmtKind::Import { path } => StmtKind::Import { path: path.clone() },
+        StmtKind::WebClose => StmtKind::WebClose,
+        StmtKind::WebBringToFront => StmtKind::WebBringToFront,
+        StmtKind::WinGuardOff => StmtKind::WinGuardOff,
+        StmtKind::KbKey { key } => StmtKind::KbKey { key: key.clone() },
+        StmtKind::KbHotkey { combo } => StmtKind::KbHotkey {
+            combo: combo.clone(),
+        },
+        StmtKind::WebOpen(open) => StmtKind::WebOpen(crate::WebOpen {
+            browser: open.browser.clone(),
+            headless: open.headless,
+            profile: open
+                .profile
+                .as_ref()
+                .map(|expr| rewrite_expr(expr, map, shadow)),
+            attach: open
+                .attach
+                .as_ref()
+                .map(|expr| rewrite_expr(expr, map, shadow)),
+        }),
+        StmtKind::WebGoto(goto) => StmtKind::WebGoto(crate::WebGoto {
+            url: rewrite_expr(&goto.url, map, shadow),
+            wait: goto.wait,
+        }),
+        StmtKind::WebClick(click) => StmtKind::WebClick(crate::WebClick {
+            selector: rewrite_expr(&click.selector, map, shadow),
+            button: click.button,
+            count: click.count,
+            timeout: click.timeout,
+        }),
+        StmtKind::WebFill(fill) => StmtKind::WebFill(crate::WebFill {
+            selector: rewrite_expr(&fill.selector, map, shadow),
+            text: rewrite_expr(&fill.text, map, shadow),
+            secret: fill.secret,
+            timeout: fill.timeout,
+        }),
+        StmtKind::WebWait(wait) => StmtKind::WebWait(crate::WebWait {
+            selector: rewrite_expr(&wait.selector, map, shadow),
+            state: wait.state,
+            timeout: wait.timeout,
+        }),
+        StmtKind::WebRead(read) => {
+            let into = renamed(&read.into, map, shadow);
+            if !map.contains_key(&read.into) {
+                shadow.insert(read.into.clone());
+            }
+            StmtKind::WebRead(crate::WebRead {
+                selector: rewrite_expr(&read.selector, map, shadow),
+                attr: read.attr.clone(),
+                into,
+                timeout: read.timeout,
+            })
+        }
+        StmtKind::WebSelect(select) => StmtKind::WebSelect(crate::WebSelect {
+            selector: rewrite_expr(&select.selector, map, shadow),
+            value: rewrite_expr(&select.value, map, shadow),
+            by: select.by,
+            timeout: select.timeout,
+        }),
+        StmtKind::WebType(typed) => StmtKind::WebType(crate::WebType {
+            selector: rewrite_expr(&typed.selector, map, shadow),
+            text: rewrite_expr(&typed.text, map, shadow),
+            delay: typed.delay,
+        }),
+        StmtKind::WebPress(press) => StmtKind::WebPress(crate::WebPress {
+            key: press.key.clone(),
+            selector: press
+                .selector
+                .as_ref()
+                .map(|expr| rewrite_expr(expr, map, shadow)),
+        }),
+        StmtKind::WebScreenshot(shot) => StmtKind::WebScreenshot(crate::WebScreenshot {
+            path: rewrite_expr(&shot.path, map, shadow),
+            selector: shot
+                .selector
+                .as_ref()
+                .map(|expr| rewrite_expr(expr, map, shadow)),
+        }),
+        StmtKind::WebEval(eval) => {
+            if let Some(name) = &eval.into
+                && !map.contains_key(name)
+            {
+                shadow.insert(name.clone());
+            }
+            StmtKind::WebEval(crate::WebEval {
+                source: rewrite_expr(&eval.source, map, shadow),
+                into: eval.into.as_ref().map(|name| renamed(name, map, shadow)),
+            })
+        }
+        StmtKind::WebMove(mv) => StmtKind::WebMove(crate::WebMove {
+            selector: rewrite_expr(&mv.selector, map, shadow),
+            human: mv.human,
+            offset: mv
+                .offset
+                .as_ref()
+                .map(|(x, y)| (rewrite_expr(x, map, shadow), rewrite_expr(y, map, shadow))),
+        }),
+        StmtKind::MouseMove(mv) => StmtKind::MouseMove(crate::MouseMove {
+            x: rewrite_expr(&mv.x, map, shadow),
+            y: rewrite_expr(&mv.y, map, shadow),
+            relative: mv.relative,
+            human: mv.human,
+            dur: mv.dur,
+        }),
+        StmtKind::MouseDrag(drag) => StmtKind::MouseDrag(crate::MouseDrag {
+            x1: rewrite_expr(&drag.x1, map, shadow),
+            y1: rewrite_expr(&drag.y1, map, shadow),
+            x2: rewrite_expr(&drag.x2, map, shadow),
+            y2: rewrite_expr(&drag.y2, map, shadow),
+            dur: drag.dur,
+            human: drag.human,
+        }),
+        StmtKind::MouseScroll(scroll) => StmtKind::MouseScroll(crate::MouseScroll {
+            dy: rewrite_expr(&scroll.dy, map, shadow),
+            dx: scroll.dx.as_ref().map(|dx| rewrite_expr(dx, map, shadow)),
+        }),
+        StmtKind::MouseClick(click) => StmtKind::MouseClick(crate::MouseClick {
+            at: click
+                .at
+                .as_ref()
+                .map(|(x, y)| (rewrite_expr(x, map, shadow), rewrite_expr(y, map, shadow))),
+            button: click.button,
+            count: click.count,
+        }),
+        StmtKind::KbType(typed) => StmtKind::KbType(crate::KbType {
+            text: rewrite_expr(&typed.text, map, shadow),
+            delay: typed.delay,
+        }),
+        StmtKind::SaveCsv {
+            path,
+            row,
+            header,
+            append,
+        } => StmtKind::SaveCsv {
+            path: rewrite_expr(path, map, shadow),
+            row: rewrite_expr(row, map, shadow),
+            header: header.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+            append: *append,
+        },
+        StmtKind::SaveJson {
+            path,
+            value,
+            append,
+        } => StmtKind::SaveJson {
+            path: rewrite_expr(path, map, shadow),
+            value: rewrite_expr(value, map, shadow),
+            append: *append,
+        },
+        StmtKind::WinFind {
+            title,
+            class,
+            pid,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WinFind {
+                title: rewrite_expr(title, map, shadow),
+                class: class.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+                pid: pid.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::WinActivate { target, timeout } => StmtKind::WinActivate {
+            target: rewrite_expr(target, map, shadow),
+            timeout: *timeout,
+        },
+        StmtKind::WinWait {
+            title,
+            class,
+            timeout,
+            into,
+        } => {
+            if let Some(name) = into
+                && !map.contains_key(name)
+            {
+                shadow.insert(name.clone());
+            }
+            StmtKind::WinWait {
+                title: rewrite_expr(title, map, shadow),
+                class: class.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+                timeout: *timeout,
+                into: into.as_ref().map(|name| renamed(name, map, shadow)),
+            }
+        }
+        StmtKind::WinActive { into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WinActive {
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::WinList { into } => {
+            if let Some(name) = into
+                && !map.contains_key(name)
+            {
+                shadow.insert(name.clone());
+            }
+            StmtKind::WinList {
+                into: into.as_ref().map(|name| renamed(name, map, shadow)),
+            }
+        }
+        StmtKind::WinClose { target } => StmtKind::WinClose {
+            target: rewrite_expr(target, map, shadow),
+        },
+        StmtKind::WinMinimize { target } => StmtKind::WinMinimize {
+            target: rewrite_expr(target, map, shadow),
+        },
+        StmtKind::WinGuard(guard) => StmtKind::WinGuard(crate::WinGuard {
+            target: rewrite_expr(&guard.target, map, shadow),
+            mode: guard.mode,
+            timeout: guard.timeout,
+        }),
+    }
+}
+
+fn renamed(name: &str, map: &HashMap<String, String>, shadow: &HashSet<String>) -> String {
+    if shadow.contains(name) {
+        name.to_owned()
+    } else {
+        map.get(name).cloned().unwrap_or_else(|| name.to_owned())
+    }
+}
+
+fn rewrite_expr(expr: &Expr, map: &HashMap<String, String>, shadow: &HashSet<String>) -> Expr {
+    match expr {
+        Expr::Var { span, name } => Expr::Var {
+            span: span.clone(),
+            name: renamed(name, map, shadow),
+        },
+        Expr::String { span, parts } => Expr::String {
+            span: span.clone(),
+            parts: parts
+                .iter()
+                .map(|part| match part {
+                    crate::Part::Group(inner) => {
+                        crate::Part::Group(Box::new(rewrite_expr(inner, map, shadow)))
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        },
+        Expr::List { span, items } => Expr::List {
+            span: span.clone(),
+            items: items
+                .iter()
+                .map(|item| rewrite_expr(item, map, shadow))
+                .collect(),
+        },
+        Expr::Map { span, entries } => Expr::Map {
+            span: span.clone(),
+            entries: entries
+                .iter()
+                .map(|(key, value)| (key.clone(), rewrite_expr(value, map, shadow)))
+                .collect(),
+        },
+        Expr::Field { span, base, field } => Expr::Field {
+            span: span.clone(),
+            base: Box::new(rewrite_expr(base, map, shadow)),
+            field: field.clone(),
+        },
+        Expr::Unary { span, op, expr } => Expr::Unary {
+            span: span.clone(),
+            op: *op,
+            expr: Box::new(rewrite_expr(expr, map, shadow)),
+        },
+        Expr::Binary {
+            span,
+            op,
+            left,
+            right,
+        } => Expr::Binary {
+            span: span.clone(),
+            op: *op,
+            left: Box::new(rewrite_expr(left, map, shadow)),
+            right: Box::new(rewrite_expr(right, map, shadow)),
+        },
+        Expr::Call { span, name, args } => Expr::Call {
+            span: span.clone(),
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expr(arg, map, shadow))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
 fn collect(script: &Script) -> Vec<(Span, String)> {
     let mut found = Vec::new();
     collect_stmts(&script.stmts, &mut found);
@@ -99,6 +733,7 @@ fn collect_stmts(stmts: &[Stmt], found: &mut Vec<(Span, String)>) {
             StmtKind::RepeatCount { body, .. } | StmtKind::RepeatWhile { body, .. } => {
                 collect_stmts(body, found);
             }
+            StmtKind::Fn { body, .. } => collect_stmts(body, found),
             _ => {}
         }
     }
