@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::Write;
 use std::process::Command;
 
 fn wand() -> Command {
@@ -11,6 +12,55 @@ fn fixture(name: &str) -> String {
         .join("../../tests/fixtures")
         .join(name);
     path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn run_passes_arguments_and_reads_input() {
+    let dir = std::env::temp_dir().join(format!("wand-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = dir.join("args.wand");
+    std::fs::write(&args, "print $param[0]\nprint $param[1]\n").unwrap();
+    let output = wand()
+        .arg("run")
+        .arg(&args)
+        .arg("10")
+        .arg("Ada")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("10"), "{stdout}");
+    assert!(stdout.contains("Ada"), "{stdout}");
+
+    let ask = dir.join("ask.wand");
+    std::fs::write(
+        &ask,
+        "input \"How many times to loop:\" into $n\nprint $n\n",
+    )
+    .unwrap();
+    let mut child = wand()
+        .arg("run")
+        .arg(&ask)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"5\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("How many times to loop:"), "{stdout}");
+    assert!(stdout.contains('5'), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -41,8 +91,8 @@ fn check_rejects_a_missing_selector() {
 fn dry_run_masks_a_secret_and_skips_the_browser() {
     let output = wand()
         .arg("run")
-        .arg(fixture("secret.wand"))
         .arg("--dry-run")
+        .arg(fixture("secret.wand"))
         .output()
         .unwrap();
     assert!(

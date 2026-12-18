@@ -108,6 +108,11 @@ pub enum Expr {
         base: Box<Expr>,
         field: String,
     },
+    Index {
+        span: Span,
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     Unary {
         span: Span,
         op: UnaryOp,
@@ -127,6 +132,10 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Param {
+        span: Span,
+        index: u16,
+    },
 }
 
 impl Expr {
@@ -141,10 +150,12 @@ impl Expr {
             | Self::Map { span, .. }
             | Self::Now { span }
             | Self::Field { span, .. }
+            | Self::Index { span, .. }
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::Null { span }
-            | Self::Call { span, .. } => span.clone(),
+            | Self::Call { span, .. }
+            | Self::Param { span, .. } => span.clone(),
         }
     }
 }
@@ -315,6 +326,10 @@ pub enum StmtKind {
     },
     Print {
         expr: Expr,
+    },
+    Input {
+        prompt: Expr,
+        into: String,
     },
     Printf {
         format: Expr,

@@ -1,3 +1,7 @@
+## v. 0.2.1
+
+`$param[0]` reads arguments after the script file, up to 255 of them. `input` reads one line from the terminal. A value that is only an optional minus and digits is an integer. `$name[INDEX]` reads one element of a list.
+
 ## v. 0.2.0
 
 Functions, `import`, `{{ }}` strings, both quote styles, `+` for numbers and text, `null`, reference and optional parameters, file `local`, case-insensitive names, `print`, `printf`, and file `log`.

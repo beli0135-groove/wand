@@ -6,27 +6,22 @@ Wand is a scripting language for Linux desktop and browser automation. A script 
 
 ## Installation
 
-Each merge to `main` replaces the packages on the [continuous](https://github.com/beli0135-groove/wand/releases/tag/continuous) prerelease. A `v*` tag publishes the same file names on that version's release. The names below follow version 0.2.0.
-
-- [wand_0.2.0-1_amd64.deb](https://github.com/beli0135-groove/wand/releases/download/continuous/wand_0.2.0-1_amd64.deb) for Debian, Ubuntu, and Mint
-- [wand-0.2.0-1.fc.x86_64.rpm](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1.fc.x86_64.rpm) for Fedora and RHEL
-- [wand-0.2.0-1.suse.x86_64.rpm](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1.suse.x86_64.rpm) for openSUSE
-- [wand-0.2.0-1-x86_64.pkg.tar.zst](https://github.com/beli0135-groove/wand/releases/download/continuous/wand-0.2.0-1-x86_64.pkg.tar.zst) for Arch, CachyOS, and Manjaro
+The deb, rpm, and Arch packages are here: <https://github.com/beli0135-groove/wand/releases/tag/continuous>
 
 Download the file for your distribution, then install it:
 
 ```sh
 # Debian, Ubuntu, Mint
-sudo apt install ./wand_0.2.0-1_amd64.deb
+sudo apt install ./wand_*_amd64.deb
 
 # Fedora, RHEL
-sudo dnf install ./wand-0.2.0-1.fc.x86_64.rpm
+sudo dnf install ./wand-*.fc.x86_64.rpm
 
 # openSUSE
-sudo zypper install ./wand-0.2.0-1.suse.x86_64.rpm
+sudo zypper install ./wand-*.suse.x86_64.rpm
 
 # Arch, CachyOS, Manjaro
-sudo pacman -U ./wand-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./wand-*.pkg.tar.zst
 ```
 
 Desktop input still needs a writable `/dev/uinput`. `web.*` still needs Chromium.

@@ -2,7 +2,7 @@
 # Source package for a later AUR submission. This file is not uploaded by the
 # repository, and it is not the binary package GitHub Releases attach.
 pkgname=wand
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Scripting language for Linux desktop and browser automation'
 arch=('x86_64')
