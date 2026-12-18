@@ -841,14 +841,206 @@ fn eval_call<'a>(
     input: &'a mut dyn BufRead,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallEnd, RuntimeError>> + 'a>> {
     Box::pin(async move {
-        if let Expr::Call { name, args } = expr {
-            invoke(
-                name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                guard, pointer, functions, depth, input,
-            )
-            .await
-        } else {
-            eval(expr, vars, env, &op.span, source).map(CallEnd::Value)
+        match expr {
+            Expr::Call { name, args } => {
+                invoke(
+                    name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                    trace, guard, pointer, functions, depth, input,
+                )
+                .await
+            }
+            Expr::String(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    let value = match part {
+                        wand_ir::Part::Group(inner) => {
+                            match eval_call(
+                                inner, op, source, env, dry_run, desktop, browser, windows, vars,
+                                logs, trace, guard, pointer, functions, depth, input,
+                            )
+                            .await?
+                            {
+                                CallEnd::Value(value) => value,
+                                CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                            }
+                        }
+                        _ => eval(
+                            &Expr::String(vec![part.clone()]),
+                            vars,
+                            env,
+                            &op.span,
+                            source,
+                        )?,
+                    };
+                    text.push_str(&value.as_text());
+                }
+                Ok(CallEnd::Value(Value::Str(text)))
+            }
+            Expr::List(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    match eval_call(
+                        item, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => values.push(value),
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    }
+                }
+                Ok(CallEnd::Value(Value::List(values)))
+            }
+            Expr::Map(entries) => {
+                let mut values = std::collections::BTreeMap::new();
+                for (key, expr) in entries {
+                    match eval_call(
+                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => {
+                            values.insert(key.clone(), value);
+                        }
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    }
+                }
+                Ok(CallEnd::Value(Value::Map(values)))
+            }
+            Expr::Field { base, field } => {
+                let value = match eval_call(
+                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                match value {
+                    Value::Map(map) => {
+                        map.get(field).cloned().map(CallEnd::Value).ok_or_else(|| {
+                            RuntimeError::new(op.span.clone(), format!("map has no field {field}"))
+                        })
+                    }
+                    _ => Err(RuntimeError::new(
+                        op.span.clone(),
+                        "field access needs a map",
+                    )),
+                }
+            }
+            Expr::Index { base, index } => {
+                let value = match eval_call(
+                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                let Value::List(items) = value else {
+                    return Err(RuntimeError::new(op.span.clone(), "index needs a list"));
+                };
+                let index = match eval_call(
+                    index, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(Value::Int(index)) => index,
+                    CallEnd::Value(_) => {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            "non-integer value used where a number is required",
+                        ));
+                    }
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                let Some(index) = usize::try_from(index)
+                    .ok()
+                    .filter(|index| *index < items.len())
+                else {
+                    return Err(RuntimeError::new(
+                        op.span.clone(),
+                        "list index is out of range",
+                    ));
+                };
+                Ok(CallEnd::Value(items[index].clone()))
+            }
+            Expr::Unary { op: unary, expr } => {
+                let value = match eval_call(
+                    expr, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                match (unary, value) {
+                    (wand_syntax::UnaryOp::Not, Value::Bool(flag)) => {
+                        Ok(CallEnd::Value(Value::Bool(!flag)))
+                    }
+                    _ => Err(RuntimeError::new(op.span.clone(), "not expects a bool")),
+                }
+            }
+            Expr::Binary {
+                op: binary,
+                left,
+                right,
+            } => {
+                let left = match eval_call(
+                    left, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                if matches!(binary, wand_syntax::BinOp::And | wand_syntax::BinOp::Or) {
+                    let Value::Bool(flag) = left else {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            "and and or expect bools",
+                        ));
+                    };
+                    if (*binary == wand_syntax::BinOp::And && !flag)
+                        || (*binary == wand_syntax::BinOp::Or && flag)
+                    {
+                        return Ok(CallEnd::Value(Value::Bool(flag)));
+                    }
+                    let right = match eval_call(
+                        right, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                        trace, guard, pointer, functions, depth, input,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => value,
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    };
+                    return match right {
+                        Value::Bool(flag) => Ok(CallEnd::Value(Value::Bool(flag))),
+                        _ => Err(RuntimeError::new(
+                            op.span.clone(),
+                            "and and or expect bools",
+                        )),
+                    };
+                }
+                let right = match eval_call(
+                    right, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => value,
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                };
+                crate::value::combine(*binary, left, right, &op.span).map(CallEnd::Value)
+            }
+            _ => eval(expr, vars, env, &op.span, source).map(CallEnd::Value),
         }
     })
 }
