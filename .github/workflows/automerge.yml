@@ -14,6 +14,9 @@ jobs:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Queue the merge commit
         env:
           GH_TOKEN: ${{ github.token }}
