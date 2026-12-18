@@ -219,7 +219,9 @@ Before a pull request, run format, clippy, and the test suite. See [CONTRIBUTING
 
 ## Packages and release infrastructure
 
-The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pushed tag that matches `v*` runs `.github/workflows/release.yml`. Ordinary pushes do not. The workflow builds four artifacts and attaches them, plus `SHA256SUMS`, to that GitHub Release.
+The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pull request into `main` runs `.github/workflows/ci.yml`. The job is named `check`. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Draft pull requests are skipped. A pull request from this repository that is not a draft queues a merge commit through `.github/workflows/automerge.yml`. GitHub creates that commit after `check` is required and green. Fork pull requests are not merged automatically. The `main` ruleset requires a pull request and a green `check`, and it blocks force-pushes. It does not require reviews.
+
+A push to `main` runs `.github/workflows/release.yml`. The workflow builds the four artifacts below and replaces them, plus `SHA256SUMS`, on the `continuous` prerelease. The release notes record the commit. `continuous` is not the latest release. Package file names still use the version in `Cargo.toml`. A pushed tag that matches `v*` runs the same build and attaches those files to that version's GitHub Release.
 
 | Job | Container | Script argument | Artifact |
 | --- | --- | --- | --- |
