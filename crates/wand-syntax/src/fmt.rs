@@ -353,6 +353,8 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
         }
         StmtKind::WebBringToFront => out.push_str("web.bring_to_front"),
         StmtKind::MouseClick(click) => push_mouse(out, click),
+        StmtKind::MouseDown(hold) => push_hold(out, "mouse.down", hold.button),
+        StmtKind::MouseUp(hold) => push_hold(out, "mouse.up", hold.button),
         StmtKind::KbType(typing) => {
             out.push_str("kb.type ");
             push_expr(out, &typing.text, 0, false);
@@ -603,6 +605,14 @@ fn push_mouse(out: &mut String, click: &MouseClick) {
     if name == "mouse.click" && click.count != 1 {
         out.push_str(" count=");
         out.push_str(&click.count.to_string());
+    }
+}
+
+fn push_hold(out: &mut String, name: &str, button: Button) {
+    out.push_str(name);
+    if button != Button::Left {
+        out.push_str(" button=");
+        out.push_str(button_name(button));
     }
 }
 
@@ -923,6 +933,16 @@ mod tests {
             "fn greet(&$name, ?$title, $n = 1)\n  return $name\nend\ngreet($name, null)\n"
         );
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn mouse_hold_formats_the_button_only_when_needed() {
+        let source = "mouse.down\nmouse.down button=right\nmouse.up button=middle\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(
+            formatted,
+            "mouse.down\nmouse.down button=right\nmouse.up button=middle\n"
+        );
     }
 
     #[test]

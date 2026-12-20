@@ -34,6 +34,31 @@ struct ActiveGuard {
     timeout_ms: u64,
 }
 
+#[derive(Default)]
+struct Held {
+    left: bool,
+    right: bool,
+    middle: bool,
+}
+
+impl Held {
+    fn get(&self, button: Button) -> bool {
+        match button {
+            Button::Left => self.left,
+            Button::Right => self.right,
+            Button::Middle => self.middle,
+        }
+    }
+
+    fn set(&mut self, button: Button, down: bool) {
+        match button {
+            Button::Left => self.left = down,
+            Button::Right => self.right = down,
+            Button::Middle => self.middle = down,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     source: &str,
@@ -57,6 +82,7 @@ pub async fn execute(
     let mut trace = Vec::new();
     let mut guard = None;
     let mut pointer = (0, 0);
+    let mut held = Held::default();
     let halt = run_ops(
         &program.ops,
         source,
@@ -70,12 +96,16 @@ pub async fn execute(
         &mut trace,
         &mut guard,
         &mut pointer,
+        &mut held,
         &functions,
         false,
         0,
         input,
     )
-    .await?;
+    .await;
+    let released = release_held(desktop, &mut held, dry_run).await;
+    let halt = halt?;
+    released?;
     let code = match halt {
         Some(Halt::Exit(code)) => code,
         Some(Halt::Break) => {
@@ -103,6 +133,7 @@ fn run_ops<'a>(
     trace: &'a mut Vec<String>,
     guard: &'a mut Option<ActiveGuard>,
     pointer: &'a mut (i32, i32),
+    held: &'a mut Held,
     functions: &'a HashMap<String, &'a Function>,
     in_fn: bool,
     depth: usize,
@@ -114,7 +145,7 @@ fn run_ops<'a>(
                 OpKind::Assign { name, expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -133,7 +164,7 @@ fn run_ops<'a>(
                 OpKind::Print { expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -201,7 +232,7 @@ fn run_ops<'a>(
                 OpKind::Return { expr } => {
                     let value = match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -214,7 +245,7 @@ fn run_ops<'a>(
                 OpKind::Call { name, args } => {
                     match invoke(
                         name, args, op, source, env, dry_run, desktop, browser, windows, vars,
-                        logs, trace, guard, pointer, functions, depth, input,
+                        logs, trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -470,6 +501,12 @@ fn run_ops<'a>(
                     let x2 = eval_int(&drag.x2, vars, env, &op.span, source)?;
                     let y2 = eval_int(&drag.y2, vars, env, &op.span, source)?;
                     trace.push(format!("mouse.drag {x1} {y1} {x2} {y2}"));
+                    if held.get(Button::Left) {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            "left button is already down",
+                        ));
+                    }
                     if !dry_run {
                         check_guard(guard, windows, vars, env, source, &op.span).await?;
                         desktop
@@ -517,6 +554,12 @@ fn run_ops<'a>(
                 }
                 OpKind::MouseClick(click) => {
                     trace.push("mouse.click".to_owned());
+                    if held.get(click.button) {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            format!("{} button is already down", button_word(click.button)),
+                        ));
+                    }
                     if !dry_run {
                         check_guard(guard, windows, vars, env, source, &op.span).await?;
                         if let Some((x, y)) = &click.at {
@@ -535,6 +578,42 @@ fn run_ops<'a>(
                             .await
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                     }
+                }
+                OpKind::MouseDown(hold) => {
+                    let name = button_word(hold.button);
+                    trace.push(format!("mouse.down {name}"));
+                    if held.get(hold.button) {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            format!("{name} button is already down"),
+                        ));
+                    }
+                    if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
+                        desktop
+                            .press(desk_button(hold.button))
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                    held.set(hold.button, true);
+                }
+                OpKind::MouseUp(hold) => {
+                    let name = button_word(hold.button);
+                    trace.push(format!("mouse.up {name}"));
+                    if !held.get(hold.button) {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            format!("{name} button is not down"),
+                        ));
+                    }
+                    if !dry_run {
+                        check_guard(guard, windows, vars, env, source, &op.span).await?;
+                        desktop
+                            .release(desk_button(hold.button))
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                    held.set(hold.button, false);
                 }
                 OpKind::KbType(typed) => {
                     let text = eval(&typed.text, vars, env, &op.span, source)?.as_text();
@@ -581,7 +660,7 @@ fn run_ops<'a>(
                     let body = if flag { then_body } else { else_body };
                     if let Some(halt) = run_ops(
                         body, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                        guard, pointer, functions, in_fn, depth, input,
+                        guard, pointer, held, functions, in_fn, depth, input,
                     )
                     .await?
                     {
@@ -603,7 +682,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, functions, in_fn, depth, input,
+                            trace, guard, pointer, held, functions, in_fn, depth, input,
                         )
                         .await?
                         {
@@ -623,7 +702,7 @@ fn run_ops<'a>(
                         }
                         if let Some(halt) = run_ops(
                             body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, functions, in_fn, depth, input,
+                            trace, guard, pointer, held, functions, in_fn, depth, input,
                         )
                         .await?
                         {
@@ -836,6 +915,7 @@ fn eval_call<'a>(
     trace: &'a mut Vec<String>,
     guard: &'a mut Option<ActiveGuard>,
     pointer: &'a mut (i32, i32),
+    held: &'a mut Held,
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
     input: &'a mut dyn BufRead,
@@ -845,7 +925,7 @@ fn eval_call<'a>(
             Expr::Call { name, args } => {
                 invoke(
                     name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                    trace, guard, pointer, functions, depth, input,
+                    trace, guard, pointer, held, functions, depth, input,
                 )
                 .await
             }
@@ -856,7 +936,7 @@ fn eval_call<'a>(
                         wand_ir::Part::Group(inner) => {
                             match eval_call(
                                 inner, op, source, env, dry_run, desktop, browser, windows, vars,
-                                logs, trace, guard, pointer, functions, depth, input,
+                                logs, trace, guard, pointer, held, functions, depth, input,
                             )
                             .await?
                             {
@@ -881,7 +961,7 @@ fn eval_call<'a>(
                 for item in items {
                     match eval_call(
                         item, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -896,7 +976,7 @@ fn eval_call<'a>(
                 for (key, expr) in entries {
                     match eval_call(
                         expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -911,7 +991,7 @@ fn eval_call<'a>(
             Expr::Field { base, field } => {
                 let value = match eval_call(
                     base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -933,7 +1013,7 @@ fn eval_call<'a>(
             Expr::Index { base, index } => {
                 let value = match eval_call(
                     base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -945,7 +1025,7 @@ fn eval_call<'a>(
                 };
                 let index = match eval_call(
                     index, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -972,7 +1052,7 @@ fn eval_call<'a>(
             Expr::Unary { op: unary, expr } => {
                 let value = match eval_call(
                     expr, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -993,7 +1073,7 @@ fn eval_call<'a>(
             } => {
                 let left = match eval_call(
                     left, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -1014,7 +1094,7 @@ fn eval_call<'a>(
                     }
                     let right = match eval_call(
                         right, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, functions, depth, input,
+                        trace, guard, pointer, held, functions, depth, input,
                     )
                     .await?
                     {
@@ -1031,7 +1111,7 @@ fn eval_call<'a>(
                 }
                 let right = match eval_call(
                     right, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, functions, depth, input,
+                    guard, pointer, held, functions, depth, input,
                 )
                 .await?
                 {
@@ -1061,6 +1141,7 @@ fn invoke<'a>(
     trace: &'a mut Vec<String>,
     guard: &'a mut Option<ActiveGuard>,
     pointer: &'a mut (i32, i32),
+    held: &'a mut Held,
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
     input: &'a mut dyn BufRead,
@@ -1082,7 +1163,7 @@ fn invoke<'a>(
         for arg in args {
             match eval_call(
                 arg, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace, guard,
-                pointer, functions, depth, input,
+                pointer, held, functions, depth, input,
             )
             .await?
             {
@@ -1131,6 +1212,7 @@ fn invoke<'a>(
             trace,
             guard,
             pointer,
+            held,
             functions,
             true,
             depth + 1,
@@ -1392,6 +1474,38 @@ fn desk_button(button: Button) -> DeskButton {
         Button::Left => DeskButton::Left,
         Button::Right => DeskButton::Right,
         Button::Middle => DeskButton::Middle,
+    }
+}
+
+fn button_word(button: Button) -> &'static str {
+    match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+    }
+}
+
+async fn release_held(
+    desktop: &mut impl DesktopInput,
+    held: &mut Held,
+    dry_run: bool,
+) -> Result<(), RuntimeError> {
+    let mut failed = None;
+    for button in [Button::Left, Button::Right, Button::Middle] {
+        if !held.get(button) {
+            continue;
+        }
+        if !dry_run
+            && let Err(err) = desktop.release(desk_button(button)).await
+            && failed.is_none()
+        {
+            failed = Some(RuntimeError::new(0..0, err.message));
+        }
+        held.set(button, false);
+    }
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -1843,6 +1957,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let err = lower(&parse("web.press notakey\n").unwrap()).unwrap_err();
         assert!(err.message.contains("unknown key"));
+    }
+
+    #[test]
+    fn mouse_hold_overlaps_and_releases_leftovers() {
+        let (_, desktop, _) = run(
+            "mouse.down\nsleep 1ms\nmouse.down button=right\nmouse.move 400 300\nsleep 1ms\nmouse.up\nsleep 1ms\nmouse.up button=right\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            desktop.calls,
+            vec![
+                wand_desktop::DesktopCall::Press {
+                    button: DeskButton::Left
+                },
+                wand_desktop::DesktopCall::Press {
+                    button: DeskButton::Right
+                },
+                wand_desktop::DesktopCall::Move {
+                    x: 400,
+                    y: 300,
+                    relative: false,
+                    dur_ms: 300,
+                },
+                wand_desktop::DesktopCall::Release {
+                    button: DeskButton::Left
+                },
+                wand_desktop::DesktopCall::Release {
+                    button: DeskButton::Right
+                },
+            ]
+        );
+        let (_, desktop, _) = run("mouse.down\nmouse.up\n", Env::new(), false).unwrap();
+        assert_eq!(
+            desktop.calls,
+            vec![
+                wand_desktop::DesktopCall::Press {
+                    button: DeskButton::Left
+                },
+                wand_desktop::DesktopCall::Release {
+                    button: DeskButton::Left
+                },
+            ]
+        );
+        let (_, desktop, _) = run(
+            "mouse.down button=middle\nmouse.up button=middle\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            desktop.calls.as_slice(),
+            [
+                wand_desktop::DesktopCall::Press {
+                    button: DeskButton::Middle
+                },
+                wand_desktop::DesktopCall::Release {
+                    button: DeskButton::Middle
+                }
+            ]
+        ));
+        let (_, desktop, _) = run("mouse.down\n", Env::new(), false).unwrap();
+        assert!(matches!(
+            desktop.calls.last(),
+            Some(wand_desktop::DesktopCall::Release {
+                button: DeskButton::Left
+            })
+        ));
+        let err = run("mouse.up\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("left button is not down"));
+        let err = run("mouse.down\nmouse.down\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("left button is already down"));
+        let err = run("mouse.down\nmouse.click\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("left button is already down"));
+        let err = run("mouse.down\nmouse.drag 0 0 4 0\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("left button is already down"));
+        let err = run("mouse.up\n", Env::new(), true).unwrap_err();
+        assert!(err.message.contains("left button is not down"));
+        let program = lower(&parse("mouse.down\nassert false\n").expect("syntax")).expect("check");
+        let mut desktop = MockDesktop::default();
+        let mut browser = MockBrowser::default();
+        let mut windows = wand_window::MockWindow::default();
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                "mouse.down\nassert false\n",
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &[],
+                &mut std::io::empty(),
+            ))
+            .unwrap_err();
+        assert!(err.message.contains("assert"));
+        assert!(matches!(
+            desktop.calls.as_slice(),
+            [
+                wand_desktop::DesktopCall::Press {
+                    button: DeskButton::Left
+                },
+                wand_desktop::DesktopCall::Release {
+                    button: DeskButton::Left
+                }
+            ]
+        ));
     }
 
     #[test]

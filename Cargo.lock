@@ -1836,7 +1836,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wand-browser"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chromiumoxide",
  "chromiumoxide_cdp",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "wand-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "wand-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "evdev",
  "thiserror",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "wand-ir"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "thiserror",
  "wand-desktop",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "wand-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "wand-syntax"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chumsky",
  "thiserror",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "wand-window"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",

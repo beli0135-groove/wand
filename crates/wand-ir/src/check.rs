@@ -8,9 +8,9 @@ use wand_syntax::{
 use crate::Span;
 use crate::error::CheckError;
 use crate::op::{
-    CodeExpr, Expr, Function, KbType, MouseClick, MouseDrag, MouseMove, MouseScroll, Op, OpKind,
-    Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead,
-    WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
+    CodeExpr, Expr, Function, KbType, MouseButton, MouseClick, MouseDrag, MouseMove, MouseScroll,
+    Op, OpKind, Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen,
+    WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -388,6 +388,12 @@ fn lower_stmt(
             },
             button: click.button,
             count: click.count,
+        }),
+        StmtKind::MouseDown(hold) => OpKind::MouseDown(MouseButton {
+            button: hold.button,
+        }),
+        StmtKind::MouseUp(hold) => OpKind::MouseUp(MouseButton {
+            button: hold.button,
         }),
         StmtKind::KbType(typed) => OpKind::KbType(KbType {
             text: text_expr(&typed.text, env, sigs)?,

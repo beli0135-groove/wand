@@ -58,6 +58,8 @@ wand doctor
   - [mouse.click](#mouse-click)
   - [mouse.double_click](#mouse-double-click)
   - [mouse.right_click](#mouse-right-click)
+  - [mouse.down](#mouse-down)
+  - [mouse.up](#mouse-up)
   - [kb.type](#kb-type)
   - [kb.key](#kb-key)
   - [kb.hotkey](#kb-hotkey)
@@ -718,6 +720,39 @@ mouse.right_click X Y
 ```
 
 One right click. Same coordinate rules as `mouse.click`.
+
+<a id="mouse-down"></a>
+### mouse.down
+
+```
+mouse.down
+mouse.down button=right
+```
+
+Press a button and leave it down. `button` is `left`, `right`, or `middle`. The default is `left`. The press is at the current pointer position. A later `mouse.move` keeps the button down. Pressing a button that is already down is `left button is already down`, with that button's name. `mouse.click` and `mouse.drag` fail while the button they use is down.
+
+```
+mouse.down
+sleep 2s
+mouse.down button=right
+mouse.move 400 300
+sleep 4s
+mouse.up
+sleep 1s
+mouse.up button=right
+```
+
+From second 2 both buttons are down. At second 6 the left button is released. `sleep` is the hold time.
+
+<a id="mouse-up"></a>
+### mouse.up
+
+```
+mouse.up
+mouse.up button=right
+```
+
+Release a button. `button` is `left`, `right`, or `middle`. The default is `left`. Releasing a button that is not down is `left button is not down`, with that button's name. When the script ends, exits, or fails, any button still down is released.
 
 <a id="kb-type"></a>
 ### kb.type

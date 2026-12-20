@@ -556,6 +556,8 @@ fn rewrite_kind(
             button: click.button,
             count: click.count,
         }),
+        StmtKind::MouseDown(hold) => StmtKind::MouseDown(*hold),
+        StmtKind::MouseUp(hold) => StmtKind::MouseUp(*hold),
         StmtKind::KbType(typed) => StmtKind::KbType(crate::KbType {
             text: rewrite_expr(&typed.text, map, shadow),
             delay: typed.delay,

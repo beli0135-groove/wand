@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use wand_ir::lower;
-use wand_syntax::{Expr, Part, Stmt, StmtKind, parse};
+use wand_syntax::{Button, Expr, Part, Stmt, StmtKind, parse};
 
 pub fn emit_python(source: &str, desktop: &str) -> Result<String, String> {
     let script = parse(source).map_err(|errors| {
@@ -86,6 +86,8 @@ fn helper(name: &str, tool: &str) -> String {
         "web_front" => "def web_bring_to_front():\n    page.bring_to_front()\n".to_owned(),
         "mouse_move" => "def mouse_move(x, y, human=False):\n    points = [(x, y)]\n    if human:\n        points = [(round(x * step / 8), round(y * step / 8)) for step in range(9)]\n    for px, py in points:\n        subprocess.run(['xdotool', 'mousemove', str(px), str(py)], check=False)\n".to_owned(),
         "mouse_click" => "def mouse_click():\n    subprocess.run(['xdotool', 'click', '1'], check=False)\n".to_owned(),
+        "mouse_down" => "def mouse_down(button):\n    code = {'left': '1', 'middle': '2', 'right': '3'}[button]\n    subprocess.run(['xdotool', 'mousedown', code], check=False)\n".to_owned(),
+        "mouse_up" => "def mouse_up(button):\n    code = {'left': '1', 'middle': '2', 'right': '3'}[button]\n    subprocess.run(['xdotool', 'mouseup', code], check=False)\n".to_owned(),
         "mouse_drag" => "def mouse_drag(x1, y1, x2, y2, human=False):\n    mouse_move(x1, y1)\n    subprocess.run(['xdotool', 'mousedown', '1'], check=False)\n    mouse_move(x2, y2, human)\n    subprocess.run(['xdotool', 'mouseup', '1'], check=False)\n".to_owned(),
         "mouse_scroll" => "def mouse_scroll(dy, dx=0):\n    subprocess.run(['xdotool', 'click', '--repeat', str(abs(dy)), '5' if dy > 0 else '4'], check=False)\n".to_owned(),
         "kb_type" => "def kb_type(text):\n    subprocess.run(['xdotool', 'type', '--', text], check=False)\n".to_owned(),
@@ -209,6 +211,20 @@ fn push_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, stmt: &Stmt, i
             used.insert("mouse_click");
             out.push_str(&pad);
             out.push_str("mouse_click()\n");
+        }
+        StmtKind::MouseDown(hold) => {
+            used.insert("mouse_down");
+            out.push_str(&format!(
+                "{pad}mouse_down({})\n",
+                py_quote(button_word(hold.button))
+            ));
+        }
+        StmtKind::MouseUp(hold) => {
+            used.insert("mouse_up");
+            out.push_str(&format!(
+                "{pad}mouse_up({})\n",
+                py_quote(button_word(hold.button))
+            ));
         }
         StmtKind::KbType(typed) => {
             used.insert("kb_type");
@@ -442,6 +458,14 @@ fn plain(parts: &[Part]) -> String {
     text
 }
 
+fn button_word(button: Button) -> &'static str {
+    match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+    }
+}
+
 fn py_quote(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -449,6 +473,21 @@ fn py_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_hold_becomes_a_python_press_and_release() {
+        let python = emit_python(
+            "mouse.down\nmouse.down button=right\nmouse.up\nmouse.up button=right\n",
+            "KDE",
+        )
+        .unwrap();
+        assert!(python.contains("mouse_down('left')"));
+        assert!(python.contains("mouse_down('right')"));
+        assert!(python.contains("mouse_up('left')"));
+        assert!(python.contains("mouse_up('right')"));
+        assert!(python.contains("xdotool', 'mousedown'"));
+        assert!(python.contains("xdotool', 'mouseup'"));
+    }
 
     #[test]
     fn list_index_becomes_a_python_index() {
