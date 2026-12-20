@@ -384,6 +384,10 @@ pub enum StmtKind {
     MouseClick(MouseClick),
     MouseDown(MouseButton),
     MouseUp(MouseButton),
+    Shell {
+        lines: Vec<Vec<Part>>,
+        end_trailing: Option<String>,
+    },
     KbType(KbType),
     KbKey {
         key: String,

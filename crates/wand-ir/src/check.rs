@@ -395,6 +395,14 @@ fn lower_stmt(
         StmtKind::MouseUp(hold) => OpKind::MouseUp(MouseButton {
             button: hold.button,
         }),
+        StmtKind::Shell { lines, .. } => {
+            let mut lowered = Vec::with_capacity(lines.len());
+            for line in lines {
+                check_parts(line, env, sigs)?;
+                lowered.push(lower_parts(line)?);
+            }
+            OpKind::Shell { lines: lowered }
+        }
         StmtKind::KbType(typed) => OpKind::KbType(KbType {
             text: text_expr(&typed.text, env, sigs)?,
             delay: typed.delay,
@@ -722,21 +730,7 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Ty,
         AstExpr::Int { .. } => Ok(Ty::Int),
         AstExpr::Bool { .. } => Ok(Ty::Bool),
         AstExpr::String { parts, .. } => {
-            for part in parts {
-                match part {
-                    AstPart::Lit(_) => {}
-                    AstPart::Var { span, name } => {
-                        known(name, span.clone(), env)?;
-                    }
-                    AstPart::Env { name, span } if name.is_empty() => {
-                        return Err(CheckError::new(span.clone(), "expected $env.NAME"));
-                    }
-                    AstPart::Env { .. } => {}
-                    AstPart::Group(inner) => {
-                        let _ = expr_ty(inner, env, sigs)?;
-                    }
-                }
-            }
+            check_parts(parts, env, sigs)?;
             Ok(Ty::Str)
         }
         AstExpr::Var { name, span } => known(name, span.clone(), env),
@@ -1028,6 +1022,42 @@ fn check_printf(
     Ok(())
 }
 
+fn check_parts(
+    parts: &[AstPart],
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<(), CheckError> {
+    for part in parts {
+        match part {
+            AstPart::Lit(_) => {}
+            AstPart::Var { span, name } => {
+                known(name, span.clone(), env)?;
+            }
+            AstPart::Env { name, span } if name.is_empty() => {
+                return Err(CheckError::new(span.clone(), "expected $env.NAME"));
+            }
+            AstPart::Env { .. } => {}
+            AstPart::Group(inner) => {
+                let _ = expr_ty(inner, env, sigs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_parts(parts: &[AstPart]) -> Result<Vec<Part>, CheckError> {
+    let mut lowered = Vec::with_capacity(parts.len());
+    for part in parts {
+        lowered.push(match part {
+            AstPart::Lit(text) => Part::Lit(text.clone()),
+            AstPart::Var { name, .. } => Part::Var(name.clone()),
+            AstPart::Env { name, .. } => Part::Env(name.clone()),
+            AstPart::Group(inner) => Part::Group(Box::new(lower_expr(inner)?)),
+        });
+    }
+    Ok(lowered)
+}
+
 fn known(name: &str, span: Span, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> {
     env.get(name)
         .copied()
@@ -1040,18 +1070,7 @@ fn lower_expr(expr: &AstExpr) -> Result<Expr, CheckError> {
         AstExpr::Bool { value, .. } => Expr::Bool(*value),
         AstExpr::Var { name, .. } => Expr::Var(name.clone()),
         AstExpr::Env { name, .. } => Expr::Env(name.clone()),
-        AstExpr::String { parts, .. } => {
-            let mut lowered = Vec::with_capacity(parts.len());
-            for part in parts {
-                lowered.push(match part {
-                    AstPart::Lit(text) => Part::Lit(text.clone()),
-                    AstPart::Var { name, .. } => Part::Var(name.clone()),
-                    AstPart::Env { name, .. } => Part::Env(name.clone()),
-                    AstPart::Group(inner) => Part::Group(Box::new(lower_expr(inner)?)),
-                });
-            }
-            Expr::String(lowered)
-        }
+        AstExpr::String { parts, .. } => Expr::String(lower_parts(parts)?),
         AstExpr::List { items, .. } => {
             let mut lowered = Vec::with_capacity(items.len());
             for item in items {
@@ -1110,6 +1129,9 @@ mod tests {
         assert!(err.message.contains("non-integer"));
         let err = program("log $missing\n").unwrap_err();
         assert!(err.message.contains("unknown variable"));
+        let err = program("@shell\necho {{$missing}}\n@endshell\n").unwrap_err();
+        assert!(err.message.contains("unknown variable"));
+        program("$name = \"hi\"\n@shell\necho {{$name}}\n@endshell\n").unwrap();
     }
 
     #[test]

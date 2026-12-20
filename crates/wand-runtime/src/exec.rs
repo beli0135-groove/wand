@@ -597,6 +597,33 @@ fn run_ops<'a>(
                     }
                     held.set(hold.button, true);
                 }
+                OpKind::Shell { lines } => {
+                    trace.push("shell".to_owned());
+                    if shell_lines_blank(lines) {
+                        continue;
+                    }
+                    let fish = env
+                        .get("SHELL")
+                        .is_some_and(|shell| shell.ends_with("fish"));
+                    if !dry_run && env.get("SHELL").filter(|shell| !shell.is_empty()).is_none() {
+                        return Err(RuntimeError::new(op.span.clone(), "cannot run shell"));
+                    }
+                    let mut script = Vec::with_capacity(lines.len());
+                    for line in lines {
+                        match interpolate_shell_line(
+                            line, op, source, env, dry_run, desktop, browser, windows, vars, logs,
+                            trace, guard, pointer, held, functions, depth, input, fish,
+                        )
+                        .await?
+                        {
+                            CallEnd::Value(value) => script.push(value.as_text()),
+                            CallEnd::Exit(code) => return Ok(Some(Halt::Exit(code))),
+                        }
+                    }
+                    if !dry_run {
+                        run_shell(&script, env, &op.span)?;
+                    }
+                }
                 OpKind::MouseUp(hold) => {
                     let name = button_word(hold.button);
                     trace.push(format!("mouse.up {name}"));
@@ -1477,6 +1504,115 @@ fn desk_button(button: Button) -> DeskButton {
     }
 }
 
+fn shell_lines_blank(lines: &[Vec<wand_ir::Part>]) -> bool {
+    lines.iter().all(|parts| {
+        parts
+            .iter()
+            .all(|part| matches!(part, wand_ir::Part::Lit(text) if text.trim().is_empty()))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn interpolate_shell_line(
+    parts: &[wand_ir::Part],
+    op: &Op,
+    source: &str,
+    env: &Env,
+    dry_run: bool,
+    desktop: &mut impl DesktopInput,
+    browser: &mut impl Browser,
+    windows: &mut impl WindowControl,
+    vars: &mut Slots,
+    logs: &mut Vec<String>,
+    trace: &mut Vec<String>,
+    guard: &mut Option<ActiveGuard>,
+    pointer: &mut (i32, i32),
+    held: &mut Held,
+    functions: &HashMap<String, &Function>,
+    depth: usize,
+    input: &mut dyn BufRead,
+    fish: bool,
+) -> Result<CallEnd, RuntimeError> {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            wand_ir::Part::Lit(lit) => text.push_str(lit),
+            wand_ir::Part::Group(inner) => {
+                match eval_call(
+                    inner, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
+                    guard, pointer, held, functions, depth, input,
+                )
+                .await?
+                {
+                    CallEnd::Value(value) => text.push_str(&quote_shell(&value.as_text(), fish)),
+                    CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                }
+            }
+            other => {
+                let value = eval(
+                    &Expr::String(vec![other.clone()]),
+                    vars,
+                    env,
+                    &op.span,
+                    source,
+                )?;
+                text.push_str(&quote_shell(&value.as_text(), fish));
+            }
+        }
+    }
+    Ok(CallEnd::Value(Value::Str(text)))
+}
+
+fn quote_shell(value: &str, fish: bool) -> String {
+    if fish {
+        let mut out = String::from("'");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn run_shell(lines: &[String], env: &Env, span: &wand_syntax::Span) -> Result<(), RuntimeError> {
+    let Some(shell) = env.get("SHELL").filter(|shell| !shell.is_empty()) else {
+        return Err(RuntimeError::new(span.clone(), "cannot run shell"));
+    };
+    let mut script = lines.join("\n");
+    script.push('\n');
+    let mut child = std::process::Command::new(shell)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::new(span.clone(), "cannot run shell"))?;
+    use std::io::Write;
+    stdin
+        .write_all(script.as_bytes())
+        .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        let code = status.code().unwrap_or(1);
+        Err(RuntimeError::new(
+            span.clone(),
+            format!("shell exited with status {code}"),
+        ))
+    }
+}
+
 fn button_word(button: Button) -> &'static str {
     match button {
         Button::Left => "left",
@@ -1957,6 +2093,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let err = lower(&parse("web.press notakey\n").unwrap()).unwrap_err();
         assert!(err.message.contains("unknown key"));
+    }
+
+    #[test]
+    fn shell_block_keeps_case_and_shares_one_shell() {
+        let dir = std::env::temp_dir().join(format!("wand-shell-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let case_file = dir.join("case.txt");
+        let pwd_file = dir.join("pwd.txt");
+        let mut env = Env::new();
+        env.insert("SHELL".to_owned(), "/usr/bin/bash".to_owned());
+        let source = format!(
+            "@shell\nprintf '%s\\n' MixedCase > {}\ncd {}\npwd > {}\n@endshell\n",
+            case_file.display(),
+            dir.display(),
+            pwd_file.display()
+        );
+        run(&source, env.clone(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&case_file).unwrap(), "MixedCase\n");
+        assert_eq!(
+            std::fs::read_to_string(&pwd_file).unwrap().trim(),
+            dir.to_str().unwrap()
+        );
+        let dry = dir.join("dry.txt");
+        let dry_source = format!("@shell\nprintf dry > {}\n@endshell\n", dry.display());
+        run(&dry_source, env.clone(), true).unwrap();
+        assert!(!dry.exists());
+        let err = run("@shell\nexit 7\n@endshell\n", env, false).unwrap_err();
+        assert!(err.message.contains("shell exited with status 7"));
+        let err = run("@shell\necho Hi\n@endshell\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("cannot run shell"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_block_inserts_quoted_wand_values() {
+        let dir = std::env::temp_dir().join(format!("wand-shell-interp-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mixed = dir.join("mixed.txt");
+        let quoted = dir.join("quoted.txt");
+        let bare = dir.join("bare.txt");
+        let literal = dir.join("literal.txt");
+        let expr = dir.join("expr.txt");
+        let mut env = Env::new();
+        env.insert("SHELL".to_owned(), "/usr/bin/bash".to_owned());
+        env.insert("WAND_SHELL_NAME".to_owned(), "From Env".to_owned());
+        let source = format!(
+            "$name = \"Mixed Case\"\n$quote = \"it's\"\n$n = 2\n@shell\nprintf '%s\\n' {{{{ $name }}}} > {}\nprintf '%s\\n' {{{{$quote}}}} > {}\nname=ShellValue\nprintf '%s\\n' $name > {}\nprintf '%s\\n' '\\{{{{$name}}}}' > {}\nprintf '%s\\n' {{{{$n + 1}}}} > {}\nprintf '%s\\n' {{{{$env.WAND_SHELL_NAME}}}} >> {}\n@endshell\n",
+            mixed.display(),
+            quoted.display(),
+            bare.display(),
+            literal.display(),
+            expr.display(),
+            mixed.display()
+        );
+        run(&source, env.clone(), false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&mixed).unwrap(),
+            "Mixed Case\nFrom Env\n"
+        );
+        assert_eq!(std::fs::read_to_string(&quoted).unwrap(), "it's\n");
+        assert_eq!(std::fs::read_to_string(&bare).unwrap(), "ShellValue\n");
+        assert_eq!(std::fs::read_to_string(&literal).unwrap(), "{{$name}}\n");
+        assert_eq!(std::fs::read_to_string(&expr).unwrap(), "3\n");
+        let dry = dir.join("dry-interp.txt");
+        let dry_source = format!(
+            "$name = \"Mixed Case\"\n@shell\nprintf '%s\\n' {{{{$name}}}} > {}\n@endshell\n",
+            dry.display()
+        );
+        run(&dry_source, env.clone(), true).unwrap();
+        assert!(!dry.exists());
+        let err = run(
+            "@shell\necho {{$env.WAND_SHELL_MISSING}}\n@endshell\n",
+            env.clone(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("WAND_SHELL_MISSING"));
+        if std::path::Path::new("/usr/bin/fish").exists() {
+            let fish_file = dir.join("fish.txt");
+            let mut fish_env = Env::new();
+            fish_env.insert("SHELL".to_owned(), "/usr/bin/fish".to_owned());
+            let fish_source = format!(
+                "$quote = \"it's\"\n@shell\nprintf '%s\\n' {{{{$quote}}}} > {}\n@endshell\n",
+                fish_file.display()
+            );
+            run(&fish_source, fish_env, false).unwrap();
+            assert_eq!(std::fs::read_to_string(&fish_file).unwrap(), "it's\n");
+        }
+        let err = lower(&parse("@shell\necho {{$missing}}\n@endshell\n").unwrap()).unwrap_err();
+        assert!(err.message.contains("unknown variable"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

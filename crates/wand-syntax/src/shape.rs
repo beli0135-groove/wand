@@ -127,7 +127,7 @@ fn shift_span(span: Span, offset: usize) -> Span {
     span.start + offset..span.end + offset
 }
 
-fn shift_expr(expr: Expr, offset: usize) -> Expr {
+pub(crate) fn shift_expr(expr: Expr, offset: usize) -> Expr {
     match expr {
         Expr::String { span, parts } => Expr::String {
             span: shift_span(span, offset),

@@ -95,6 +95,7 @@ fn helper(name: &str, tool: &str) -> String {
         "win_activate" => format!("def win_activate(title):\n    subprocess.run(['{tool}', 'search', title], check=False)\n"),
         "win_close" => format!("def win_close(title):\n    subprocess.run(['{tool}', 'close', title], check=False)\n"),
         "win_minimize" => format!("def win_minimize(title):\n    subprocess.run(['{tool}', 'minimize', title], check=False)\n"),
+        "shell_quote" => "def shell_quote(value):\n    if value is None:\n        text = 'null'\n    elif value is True:\n        text = 'true'\n    elif value is False:\n        text = 'false'\n    else:\n        text = str(value)\n    shell = os.environ['SHELL']\n    if shell.endswith('fish'):\n        return \"'\" + text.replace('\\\\', '\\\\\\\\').replace(\"'\", \"\\\\'\") + \"'\"\n    return \"'\" + text.replace(\"'\", \"'\\\\''\") + \"'\"\n".to_owned(),
         _ => String::new(),
     }
 }
@@ -217,6 +218,12 @@ fn push_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, stmt: &Stmt, i
             out.push_str(&format!(
                 "{pad}mouse_down({})\n",
                 py_quote(button_word(hold.button))
+            ));
+        }
+        StmtKind::Shell { lines, .. } => {
+            let input = py_shell_script(lines, used);
+            out.push_str(&format!(
+                "{pad}subprocess.run([os.environ['SHELL']], input={input}, text=True, check=True)\n",
             ));
         }
         StmtKind::MouseUp(hold) => {
@@ -466,6 +473,44 @@ fn button_word(button: Button) -> &'static str {
     }
 }
 
+fn py_shell_script(lines: &[Vec<Part>], used: &mut BTreeSet<&'static str>) -> String {
+    let mut pieces = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            pieces.push(py_quote("\n"));
+        }
+        for part in line {
+            match part {
+                Part::Lit(lit) => {
+                    if !lit.is_empty() {
+                        pieces.push(py_quote(lit));
+                    }
+                }
+                Part::Var { name, .. } => {
+                    used.insert("shell_quote");
+                    pieces.push(format!("shell_quote({name})"));
+                }
+                Part::Env { name, .. } => {
+                    used.insert("shell_quote");
+                    pieces.push(format!("shell_quote(os.environ[{}])", py_quote(name)));
+                }
+                Part::Group(expr) => {
+                    used.insert("shell_quote");
+                    pieces.push(format!("shell_quote({})", py_expr(expr, false)));
+                }
+            }
+        }
+    }
+    if !lines.is_empty() {
+        pieces.push(py_quote("\n"));
+    }
+    if pieces.is_empty() {
+        py_quote("")
+    } else {
+        pieces.join(" + ")
+    }
+}
+
 fn py_quote(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -473,6 +518,21 @@ fn py_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_block_becomes_a_python_shell() {
+        let python = emit_python("@shell\nprintf '%s\\n' MixedCase\n@endshell\n", "KDE").unwrap();
+        assert!(python.contains("os.environ['SHELL']"));
+        assert!(python.contains("MixedCase"));
+        assert!(python.contains("check=True"));
+        let interpolated = emit_python(
+            "$name = \"Mixed Case\"\n@shell\nprintf '%s\\n' {{$name}}\n@endshell\n",
+            "KDE",
+        )
+        .unwrap();
+        assert!(interpolated.contains("shell_quote(name)"));
+        assert!(interpolated.contains("def shell_quote"));
+    }
 
     #[test]
     fn mouse_hold_becomes_a_python_press_and_release() {

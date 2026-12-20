@@ -144,6 +144,28 @@ fn push_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             push_end(out, indent, end_leading, end_trailing);
         }
+        StmtKind::Shell {
+            lines,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("@shell");
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for line in lines {
+                if shell_line_blank(line) {
+                    out.push('\n');
+                } else {
+                    push_indent(out, indent + 1);
+                    push_shell_line(out, line);
+                    out.push('\n');
+                }
+            }
+            push_indent(out, indent);
+            out.push_str("@endshell");
+            push_trailing(out, end_trailing);
+            out.push('\n');
+        }
         other => {
             push_indent(out, indent);
             push_simple(out, other);
@@ -493,7 +515,10 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             push_dur_opt(out, "timeout", guard.timeout, DEFAULT_GUARD);
         }
         StmtKind::WinGuardOff => out.push_str("win.guard off"),
-        StmtKind::If { .. } | StmtKind::RepeatCount { .. } | StmtKind::RepeatWhile { .. } => {}
+        StmtKind::Shell { .. }
+        | StmtKind::If { .. }
+        | StmtKind::RepeatCount { .. }
+        | StmtKind::RepeatWhile { .. } => {}
     }
 }
 
@@ -861,6 +886,42 @@ fn push_lit(out: &mut String, text: &str) {
     push_parts(out, &[Part::Lit(text.to_owned())]);
 }
 
+fn shell_line_blank(parts: &[Part]) -> bool {
+    parts
+        .iter()
+        .all(|part| matches!(part, Part::Lit(text) if text.is_empty()))
+}
+
+fn push_shell_line(out: &mut String, parts: &[Part]) {
+    for part in parts {
+        match part {
+            Part::Lit(lit) => {
+                let chars: Vec<char> = lit.chars().collect();
+                let mut index = 0;
+                while index < chars.len() {
+                    if chars[index] == '{' && chars.get(index + 1) == Some(&'{') {
+                        out.push_str("\\{{");
+                        index += 2;
+                    } else {
+                        out.push(chars[index]);
+                        index += 1;
+                    }
+                }
+            }
+            Part::Var { name, .. } | Part::Env { name, .. } => {
+                out.push_str("{{$");
+                out.push_str(name);
+                out.push_str("}}");
+            }
+            Part::Group(expr) => {
+                out.push_str("{{");
+                push_expr(out, expr, 0, false);
+                out.push_str("}}");
+            }
+        }
+    }
+}
+
 fn push_escaped(out: &mut String, text: &str) {
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
@@ -933,6 +994,26 @@ mod tests {
             "fn greet(&$name, ?$title, $n = 1)\n  return $name\nend\ngreet($name, null)\n"
         );
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn shell_block_formats_with_indented_body() {
+        let source = "@SHELL\nprintf '%s\\n' MixedCase\n\n# Keep Case\n@endshell\nrepeat 1\n@shell\nls\n@endshell\nend\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(
+            formatted,
+            "@shell\n  printf '%s\\n' MixedCase\n\n  # Keep Case\n@endshell\nrepeat 1\n  @shell\n    ls\n  @endshell\nend\n"
+        );
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        let interpolated = format_source(
+            "@shell\nprintf '%s\\n' {{$name}}\nprintf '%s\\n' \\{{$name}}\n@endshell\n",
+        )
+        .unwrap();
+        assert_eq!(
+            interpolated,
+            "@shell\n  printf '%s\\n' {{$name}}\n  printf '%s\\n' \\{{$name}}\n@endshell\n"
+        );
+        assert_eq!(format_source(&interpolated).unwrap(), interpolated);
     }
 
     #[test]

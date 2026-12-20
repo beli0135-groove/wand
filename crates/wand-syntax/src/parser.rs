@@ -22,9 +22,85 @@ where
     let mut errors = Vec::new();
     let mut leading = Vec::new();
     let mut offset = 0usize;
+    let mut shell: Option<OpenShell> = None;
+    let expression = expr();
     for line in source.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
         let trimmed = body.trim();
+        if shell.is_some() {
+            match shell_mark(body) {
+                Some(ShellMark::Close { trailing }) => {
+                    if let Some(open) = shell.take() {
+                        match parse_shell_lines(
+                            source,
+                            strip_shared_indent(open.lines),
+                            &expression,
+                        ) {
+                            Ok(shell_lines) => lines.push(AnnotatedLine {
+                                line: shape::Line {
+                                    span: open.start..offset + body.len(),
+                                    kind: shape::LineKind::Stmt(crate::StmtKind::Shell {
+                                        lines: shell_lines,
+                                        end_trailing: trailing,
+                                    }),
+                                },
+                                leading: open.leading,
+                                trailing: open.trailing,
+                            }),
+                            Err(mut line_errors) => errors.append(&mut line_errors),
+                        }
+                    }
+                }
+                Some(ShellMark::Open { .. }) => {
+                    errors.push(SyntaxError::new(
+                        offset..offset + body.len(),
+                        "nested @shell",
+                    ));
+                }
+                Some(ShellMark::Bad) => {
+                    errors.push(SyntaxError::new(
+                        offset..offset + body.len(),
+                        "shell takes no arguments",
+                    ));
+                }
+                None => {
+                    if let Some(open) = shell.as_mut() {
+                        open.lines.push((offset, body.to_owned()));
+                    }
+                }
+            }
+            offset += line.len();
+            continue;
+        }
+        match shell_mark(body) {
+            Some(ShellMark::Open { trailing }) => {
+                shell = Some(OpenShell {
+                    start: offset,
+                    lines: Vec::new(),
+                    leading: std::mem::take(&mut leading),
+                    trailing,
+                });
+                offset += line.len();
+                continue;
+            }
+            Some(ShellMark::Close { .. }) => {
+                errors.push(SyntaxError::new(
+                    offset..offset + body.len(),
+                    "@endshell without @shell",
+                ));
+                offset += line.len();
+                continue;
+            }
+            Some(ShellMark::Bad) => {
+                errors.push(SyntaxError::new(
+                    offset..offset + body.len(),
+                    "shell takes no arguments",
+                ));
+                offset += line.len();
+                continue;
+            }
+            None => {}
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             leading.push(trimmed.to_owned());
             offset += line.len();
@@ -48,6 +124,12 @@ where
         }
         offset += line.len();
     }
+    if let Some(open) = shell {
+        errors.push(SyntaxError::new(
+            open.start..open.start + 6,
+            "unclosed @shell",
+        ));
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -58,6 +140,156 @@ where
         }),
         Err(err) => Err(vec![err]),
     }
+}
+
+struct OpenShell {
+    start: usize,
+    lines: Vec<(usize, String)>,
+    leading: Vec<String>,
+    trailing: Option<String>,
+}
+
+enum ShellMark {
+    Open { trailing: Option<String> },
+    Close { trailing: Option<String> },
+    Bad,
+}
+
+fn shell_mark(body: &str) -> Option<ShellMark> {
+    let (code, trailing) = split_comment(body);
+    let trimmed = code.trim();
+    let keyword = trimmed.split_whitespace().next().unwrap_or("");
+    if keyword.eq_ignore_ascii_case("@shell") {
+        if trimmed.eq_ignore_ascii_case("@shell") {
+            Some(ShellMark::Open { trailing })
+        } else {
+            Some(ShellMark::Bad)
+        }
+    } else if keyword.eq_ignore_ascii_case("@endshell") {
+        if trimmed.eq_ignore_ascii_case("@endshell") {
+            Some(ShellMark::Close { trailing })
+        } else {
+            Some(ShellMark::Bad)
+        }
+    } else {
+        None
+    }
+}
+
+fn strip_shared_indent(lines: Vec<(usize, String)>) -> Vec<(usize, String)> {
+    let min = lines
+        .iter()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(_, line)| line.chars().take_while(|ch| *ch == ' ').count())
+        .min()
+        .unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|(offset, line)| {
+            if line.trim().is_empty() {
+                (offset, String::new())
+            } else {
+                (offset + min, line.chars().skip(min).collect())
+            }
+        })
+        .collect()
+}
+
+fn parse_shell_lines<'src, E>(
+    source: &'src str,
+    lines: Vec<(usize, String)>,
+    expression: &E,
+) -> Result<Vec<Vec<Part>>, Vec<SyntaxError>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let mut parsed = Vec::with_capacity(lines.len());
+    let mut errors = Vec::new();
+    for (offset, line) in lines {
+        match parse_shell_line(source, &line, offset, expression) {
+            Ok(parts) => parsed.push(parts),
+            Err(err) => errors.push(err),
+        }
+    }
+    if errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(errors)
+    }
+}
+
+fn parse_shell_line<'src, E>(
+    source: &'src str,
+    line: &str,
+    offset: usize,
+    expression: &E,
+) -> Result<Vec<Part>, SyntaxError>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let mut parts = Vec::new();
+    let mut lit = String::new();
+    let mut index = 0;
+    while index < line.len() {
+        let rest = &line[index..];
+        if rest.starts_with("\\{{") {
+            lit.push_str("{{");
+            index += 3;
+            continue;
+        }
+        if rest.starts_with("{{") {
+            if !lit.is_empty() {
+                parts.push(Part::Lit(std::mem::take(&mut lit)));
+            }
+            let inner_at = index + 2;
+            let Some(rel) = line[inner_at..].find("}}") else {
+                return Err(SyntaxError::new(
+                    offset + index..offset + line.len(),
+                    "missing }}",
+                ));
+            };
+            let inner_start = offset + inner_at;
+            let inner_end = inner_start + rel;
+            let Some(inner) = source.get(inner_start..inner_end) else {
+                return Err(SyntaxError::new(
+                    offset + index..offset + line.len(),
+                    "missing }}",
+                ));
+            };
+            let inner_parser = expression
+                .clone()
+                .padded_by(one_of(" \t").repeated().ignored())
+                .then_ignore(end());
+            match inner_parser.parse(inner).into_result() {
+                Ok(expr) => parts.push(Part::Group(Box::new(shape::shift_expr(
+                    expr,
+                    offset + inner_at,
+                )))),
+                Err(parse_errors) => {
+                    let err = parse_errors
+                        .into_iter()
+                        .next()
+                        .map(|err| syntax_error(&err, offset + inner_at))
+                        .unwrap_or_else(|| {
+                            SyntaxError::new(
+                                offset + inner_at..offset + inner_at + inner.len(),
+                                "missing }}",
+                            )
+                        });
+                    return Err(err);
+                }
+            }
+            index = inner_at + rel + 2;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or('\0');
+        lit.push(ch);
+        index += ch.len_utf8();
+    }
+    if !lit.is_empty() || parts.is_empty() {
+        parts.push(Part::Lit(lit));
+    }
+    Ok(parts)
 }
 
 fn split_comment(body: &str) -> (&str, Option<String>) {
@@ -789,6 +1021,47 @@ mod tests {
     }
 
     #[test]
+    fn shell_block_keeps_case_and_strips_shared_indent() {
+        let script =
+            parse("@SHELL\n  printf '%s\\n' MixedCase\n\n  # Keep Case\n@endshell\n").unwrap();
+        match &script.stmts[0].kind {
+            crate::StmtKind::Shell { lines, .. } => {
+                assert_eq!(
+                    lines,
+                    &vec![
+                        vec![crate::Part::Lit("printf '%s\\n' MixedCase".to_owned())],
+                        vec![crate::Part::Lit(String::new())],
+                        vec![crate::Part::Lit("# Keep Case".to_owned())],
+                    ]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_block_parses_interpolation_and_literal_braces() {
+        let script =
+            parse("@shell\nprintf '%s\\n' {{$name}}\nprintf '%s\\n' \\{{$name}}\n@endshell\n")
+                .unwrap();
+        match &script.stmts[0].kind {
+            crate::StmtKind::Shell { lines, .. } => {
+                assert!(matches!(
+                    lines[0].as_slice(),
+                    [crate::Part::Lit(prefix), crate::Part::Group(_)]
+                        if prefix == "printf '%s\\n' "
+                ));
+                assert_eq!(
+                    lines[1],
+                    vec![crate::Part::Lit("printf '%s\\n' {{$name}}".to_owned())]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(first_error("@shell\necho {{$name}\n@endshell\n").contains("missing }}"));
+    }
+
+    #[test]
     fn list_indexes_read_an_element() {
         let script = parse(
             "print $items[0]\nprint $items[$i]\nprint $wins[0].title\nprint $grid[0][1]\nprint $items[1 + 2]\n",
@@ -915,6 +1188,9 @@ web.close
             ("mouse.down button=other\n", "button"),
             ("mouse.down 1 2\n", "no coordinates"),
             ("mouse.up 1\n", "no coordinates"),
+            ("@shell\necho Hi\n", "unclosed @shell"),
+            ("@endshell\n", "@endshell without @shell"),
+            ("@shell\n@shell\necho Hi\n@endshell\n", "nested @shell"),
             ("exit \"no\"\n", "integer"),
             ("web.open browser=firefox\n", "chromium"),
             ("sleep\n", "duration"),

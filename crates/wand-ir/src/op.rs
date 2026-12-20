@@ -249,6 +249,9 @@ pub enum OpKind {
     MouseClick(MouseClick),
     MouseDown(MouseButton),
     MouseUp(MouseButton),
+    Shell {
+        lines: Vec<Vec<Part>>,
+    },
     KbType(KbType),
     KbKey {
         key: String,
