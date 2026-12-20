@@ -556,6 +556,28 @@ fn rewrite_kind(
             button: click.button,
             count: click.count,
         }),
+        StmtKind::MouseDown(hold) => StmtKind::MouseDown(*hold),
+        StmtKind::MouseUp(hold) => StmtKind::MouseUp(*hold),
+        StmtKind::Shell {
+            lines,
+            end_trailing,
+        } => StmtKind::Shell {
+            lines: lines
+                .iter()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            crate::Part::Group(inner) => {
+                                crate::Part::Group(Box::new(rewrite_expr(inner, map, shadow)))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect()
+                })
+                .collect(),
+            end_trailing: end_trailing.clone(),
+        },
         StmtKind::KbType(typed) => StmtKind::KbType(crate::KbType {
             text: rewrite_expr(&typed.text, map, shadow),
             delay: typed.delay,

@@ -305,6 +305,11 @@ pub struct MouseClick {
     pub count: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseButton {
+    pub button: Button,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KbType {
     pub text: Expr,
@@ -377,6 +382,12 @@ pub enum StmtKind {
     MouseDrag(MouseDrag),
     MouseScroll(MouseScroll),
     MouseClick(MouseClick),
+    MouseDown(MouseButton),
+    MouseUp(MouseButton),
+    Shell {
+        lines: Vec<Vec<Part>>,
+        end_trailing: Option<String>,
+    },
     KbType(KbType),
     KbKey {
         key: String,

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::Span;
 use crate::ast::{
-    Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, KbType, LoadWait, MouseClick,
-    MouseDrag, MouseMove, MouseScroll, Param, SelectBy, StmtKind, WebClick, WebEval, WebFill,
-    WebGoto, WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait,
-    WinGuard,
+    Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, KbType, LoadWait, MouseButton,
+    MouseClick, MouseDrag, MouseMove, MouseScroll, Param, SelectBy, StmtKind, WebClick, WebEval,
+    WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType,
+    WebWait, WinGuard,
 };
 use crate::error::SyntaxError;
 
@@ -127,7 +127,7 @@ fn shift_span(span: Span, offset: usize) -> Span {
     span.start + offset..span.end + offset
 }
 
-fn shift_expr(expr: Expr, offset: usize) -> Expr {
+pub(crate) fn shift_expr(expr: Expr, offset: usize) -> Expr {
     match expr {
         Expr::String { span, parts } => Expr::String {
             span: shift_span(span, offset),
@@ -316,6 +316,8 @@ pub fn is_builtin(name: &str) -> bool {
             | "mouse.click"
             | "mouse.double_click"
             | "mouse.right_click"
+            | "mouse.down"
+            | "mouse.up"
             | "kb.type"
             | "kb.key"
             | "kb.hotkey"
@@ -387,6 +389,8 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         "mouse.click" => mouse_click(&mut bag, span, Button::Left, 1)?,
         "mouse.double_click" => mouse_click(&mut bag, span, Button::Left, 2)?,
         "mouse.right_click" => mouse_click(&mut bag, span, Button::Right, 1)?,
+        "mouse.down" => mouse_button(&mut bag, span, true)?,
+        "mouse.up" => mouse_button(&mut bag, span, false)?,
         "kb.type" => kb_type(&mut bag, span)?,
         "kb.key" => kb_key(&mut bag, span)?,
         "kb.hotkey" => kb_hotkey(&mut bag, span)?,
@@ -1151,6 +1155,35 @@ fn mouse_click(
     bag.reject_unknown_opts()?;
     bag.finish(&span)?;
     Ok(StmtKind::MouseClick(MouseClick { at, button, count }))
+}
+
+fn mouse_button(bag: &mut Bag<'_>, span: Span, down: bool) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    if let Some(expr) = bag.exprs.first() {
+        let name = if down { "mouse.down" } else { "mouse.up" };
+        return Err(SyntaxError::new(
+            expr.span(),
+            format!("{name} takes no coordinates"),
+        ));
+    }
+    let button = match bag.opt("button") {
+        None => Button::Left,
+        Some((OptVal::Word(word), opt_span)) => parse_button(word, opt_span)?,
+        Some((_, opt_span)) => {
+            return Err(SyntaxError::new(
+                opt_span,
+                "button expects left, right, or middle",
+            ));
+        }
+    };
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    let hold = MouseButton { button };
+    Ok(if down {
+        StmtKind::MouseDown(hold)
+    } else {
+        StmtKind::MouseUp(hold)
+    })
 }
 
 fn kb_type(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {

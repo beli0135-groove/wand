@@ -58,6 +58,9 @@ wand doctor
   - [mouse.click](#mouse-click)
   - [mouse.double_click](#mouse-double-click)
   - [mouse.right_click](#mouse-right-click)
+  - [mouse.down](#mouse-down)
+  - [mouse.up](#mouse-up)
+  - [@shell](#shell)
   - [kb.type](#kb-type)
   - [kb.key](#kb-key)
   - [kb.hotkey](#kb-hotkey)
@@ -718,6 +721,55 @@ mouse.right_click X Y
 ```
 
 One right click. Same coordinate rules as `mouse.click`.
+
+<a id="mouse-down"></a>
+### mouse.down
+
+```
+mouse.down
+mouse.down button=right
+```
+
+Press a button and leave it down. `button` is `left`, `right`, or `middle`. The default is `left`. The press is at the current pointer position. A later `mouse.move` keeps the button down. Pressing a button that is already down is `left button is already down`, with that button's name. `mouse.click` and `mouse.drag` fail while the button they use is down.
+
+```
+mouse.down
+sleep 2s
+mouse.down button=right
+mouse.move 400 300
+sleep 4s
+mouse.up
+sleep 1s
+mouse.up button=right
+```
+
+From second 2 both buttons are down. At second 6 the left button is released. `sleep` is the hold time.
+
+<a id="mouse-up"></a>
+### mouse.up
+
+```
+mouse.up
+mouse.up button=right
+```
+
+Release a button. `button` is `left`, `right`, or `middle`. The default is `left`. Releasing a button that is not down is `left button is not down`, with that button's name. When the script ends, exits, or fails, any button still down is released.
+
+<a id="shell"></a>
+### @shell
+
+```
+$name = "Mixed Case"
+@shell
+echo Hello
+printf '%s\n' MixedCase
+printf '%s\n' {{$name}}
+@endshell
+```
+
+Run the lines between `@shell` and `@endshell` as one script in the login shell from `$SHELL`. `@SHELL` is the same keyword. The lines keep their case, blank lines, and `#` lines. `$name` is shell syntax. `{{$name}}`, `{{$env.NAME}}`, and `{{expr}}` insert a Wand value as one quoted shell word. A space, a quote, or a `;` in the value stays inside that word. Fish quoting is used when `$SHELL` ends with `fish`. Any other shell gets POSIX single quotes. `\{{` writes a literal `{{`. A missing variable or a missing `}}` fails before the shell runs. `--dry-run` still checks those markers. `cd`, variables, and pipes carry to the next line. A non-zero exit stops the script with `shell exited with status N`. A missing `$SHELL` is `cannot run shell`. `--dry-run` does not start the shell. An unclosed `@shell`, an `@endshell` with no open block, and a nested `@shell` are errors.
+
+`wand fmt` indents the body one level deeper than `@shell`, the same way it indents `if` and `repeat`.
 
 <a id="kb-type"></a>
 ### kb.type
