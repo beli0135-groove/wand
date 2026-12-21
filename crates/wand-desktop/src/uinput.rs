@@ -1,5 +1,3 @@
-use std::fs;
-use std::path::Path;
 use std::time::Duration;
 
 use evdev::uinput::VirtualDevice;
@@ -11,6 +9,7 @@ use crate::clipboard::StagedClipboard;
 use crate::error::DesktopError;
 use crate::keys::tracked_keys;
 use crate::layout::LayoutMap;
+use crate::screen::screen_span;
 use crate::{Button, DesktopInput, KeyCode};
 
 pub struct UinputDesktop {
@@ -204,43 +203,6 @@ fn button_code(button: Button) -> u16 {
         Button::Right => evdev::KeyCode::BTN_RIGHT.0,
         Button::Middle => evdev::KeyCode::BTN_MIDDLE.0,
     }
-}
-
-/// Connected outputs are placed side by side using each connector's first mode.
-/// uinput absolute axes need a single pixel range, and this slice has no
-/// compositor layout protocol to ask for positions.
-fn screen_span() -> (i32, i32) {
-    let mut width = 0i32;
-    let mut height = 0i32;
-    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let status = fs::read_to_string(path.join("status")).unwrap_or_default();
-            if !status.to_ascii_lowercase().starts_with("connected") {
-                continue;
-            }
-            let Some((mode_w, mode_h)) = first_mode(&path.join("modes")) else {
-                continue;
-            };
-            width = width.saturating_add(mode_w);
-            height = height.max(mode_h);
-        }
-    }
-    if width <= 0 || height <= 0 {
-        (1920, 1080)
-    } else {
-        (
-            width.saturating_sub(1).max(1),
-            height.saturating_sub(1).max(1),
-        )
-    }
-}
-
-fn first_mode(path: &Path) -> Option<(i32, i32)> {
-    let text = fs::read_to_string(path).ok()?;
-    let line = text.lines().next()?;
-    let (w, h) = line.split_once('x')?;
-    Some((w.parse().ok()?, h.parse().ok()?))
 }
 
 #[cfg(test)]

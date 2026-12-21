@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 evdev.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 x11rb.workspace = true

@@ -1870,6 +1870,8 @@ name = "wand-desktop"
 version = "0.2.3"
 dependencies = [
  "evdev",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "x11rb",
