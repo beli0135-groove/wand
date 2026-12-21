@@ -8,6 +8,7 @@ mod layout;
 mod mock;
 mod portal;
 mod probe;
+mod screen;
 mod uinput;
 mod wlroots;
 mod xtest;

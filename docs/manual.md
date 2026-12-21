@@ -80,7 +80,7 @@ wand doctor
 
 ## Installation
 
-The deb, rpm, and Arch packages are at <https://github.com/beli0135-groove/wand/releases/tag/continuous>. A `v*` tag attaches the same kinds of files to that version's release. Download the file for the distribution, then install it. The package name is `wand`. It puts the binary at `/usr/bin/wand` and ships the GPL-3.0-or-later text.
+The deb, rpm, and Arch packages for the latest stable release are at <https://github.com/beli0135-groove/wand/releases/latest>. The rolling prerelease is at <https://github.com/beli0135-groove/wand/releases/tag/continuous>. Download the file for the distribution, then install it. The package name is `wand`. It puts the binary at `/usr/bin/wand` and ships the GPL-3.0-or-later text.
 
 ```sh
 # Debian, Ubuntu, Mint
@@ -223,9 +223,9 @@ Before a pull request, run format, clippy, and the test suite. See [CONTRIBUTING
 
 ## Packages and release infrastructure
 
-The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pull request into `main` runs `.github/workflows/ci.yml`. The job is named `check`. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Draft pull requests are skipped. A pull request from this repository that is not a draft queues a merge commit through `.github/workflows/automerge.yml`. GitHub creates that commit after `check` is required and green. Fork pull requests are not merged automatically. The `main` ruleset requires a pull request and a green `check`, and it blocks force-pushes. It does not require reviews.
+The git repository does not contain the `.deb`, `.rpm`, or Arch package. A pull request into `main` runs `.github/workflows/ci.yml`. The job is named `check`. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Draft pull requests are skipped. The `main` ruleset requires a pull request and blocks force-pushes. It does not require reviews.
 
-A push to `main` runs `.github/workflows/release.yml`. The workflow builds the four artifacts below and replaces them, plus `SHA256SUMS`, on the `continuous` prerelease. The release notes record the commit. `continuous` is not the latest release. Package file names still use the version in `Cargo.toml`. A pushed tag that matches `v*` runs the same build and attaches those files to that version's GitHub Release.
+A push to `main` runs `.github/workflows/release.yml`. The workflow builds the four artifacts below and replaces them, plus `SHA256SUMS`, on the `continuous` prerelease. The release notes record the commit. `continuous` is not the latest release. Package file names still use the version in `Cargo.toml`. If `v` plus that version is not already a GitHub Release, the same push creates that version release, tags the commit, attaches the packages, and marks the release latest. A later push that still has the same version leaves that version release unchanged. A pushed tag that matches `v*` runs the same build and attaches those files to that version's GitHub Release.
 
 | Job | Container | Script argument | Artifact |
 | --- | --- | --- | --- |
