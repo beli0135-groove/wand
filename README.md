@@ -2,11 +2,11 @@
 
 ## Description
 
-Wand is a scripting language for Linux desktop and browser automation. A script can branch, repeat, write files, drive Chromium, and move the pointer and the keyboard.
+Wand is a scripting language for Linux desktop and browser automation. A .wand script can branch and repeat, read input, write files, find and activate windows, move the pointer, type on the keyboard, and drive Chromium. wand check validates a script, wand run executes it, and wand fmt rewrites it into a canonical layout.
 
 ## Installation
 
-The deb, rpm, and Arch packages for the latest stable release are here: <https://github.com/beli0135-groove/wand/releases/latest>
+The deb, rpm, and Arch packages are here: [https://github.com/beli0135-groove/wand/releases/](https://github.com/beli0135-groove/wand/releases/tag/continuous)
 
 Download the file for your distribution, then install it:
 
