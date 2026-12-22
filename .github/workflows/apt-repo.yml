@@ -1,0 +1,133 @@
+name: Publish APT Repository
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  release:
+    types: [published]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Install APT repo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+
+      - name: Import GPG signing key and export public key
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -eu
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::error::Secret APT_GPG_PRIVATE_KEY is empty or not set."
+            exit 1
+          fi
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          if [ -z "$KEY_ID" ]; then
+            echo "::error::No secret key found after importing APT_GPG_PRIVATE_KEY."
+            exit 1
+          fi
+          echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
+          mkdir -p site/apt
+          gpg --export "$KEY_ID" > site/apt/wand.gpg
+          gpg --armor --export "$KEY_ID" > site/apt/wand.asc
+          gpg --show-keys site/apt/wand.gpg
+
+      - name: Download .deb packages from GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          dir=site/apt/pool/main/w/wand
+          mkdir -p "$dir"
+          # Latest release first (ignore failure if there is no latest release yet).
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir "$dir" --clobber || true
+          # Then every published, non-prerelease release that has .deb assets.
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 200 --json tagName -q '.[].tagName')
+          for tag in $tags; do
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir "$dir" --clobber; then
+              echo "Downloaded .deb assets from $tag"
+            else
+              echo "No .deb assets in $tag (skipped)"
+            fi
+          done
+          ls -la "$dir"
+          if [ -z "$(find "$dir" -name '*.deb' -print -quit)" ]; then
+            echo "::error::No .deb assets found in any GitHub release."
+            exit 1
+          fi
+
+      - name: Build and sign APT metadata
+        run: |
+          set -eu
+          cd site/apt
+          mkdir -p dists/stable/main/binary-amd64
+          dpkg-scanpackages --multiversion pool/main > dists/stable/main/binary-amd64/Packages
+          gzip -9nc dists/stable/main/binary-amd64/Packages > dists/stable/main/binary-amd64/Packages.gz
+          cat dists/stable/main/binary-amd64/Packages
+
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="Wand" \
+            -o APT::FTPArchive::Release::Label="Wand" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Codename="stable" \
+            -o APT::FTPArchive::Release::Architectures="amd64" \
+            -o APT::FTPArchive::Release::Components="main" \
+            -o APT::FTPArchive::Release::Description="Wand APT Repository" \
+            release dists/stable > dists/stable/Release
+          cat dists/stable/Release
+
+          gpg --batch --yes --pinentry-mode loopback --local-user "$KEY_ID" --digest-algo SHA256 \
+            -abs -o dists/stable/Release.gpg dists/stable/Release
+          gpg --batch --yes --pinentry-mode loopback --local-user "$KEY_ID" --digest-algo SHA256 \
+            --clearsign -o dists/stable/InRelease dists/stable/Release
+
+          cat > ../index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>Wand APT Repository</title></head>
+          <body>
+          <h1>Wand APT Repository</h1>
+          <p>Install Wand on Debian, Ubuntu, Linux Mint or Pop!_OS (amd64):</p>
+          <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://beli0135-groove.github.io/wand/apt/wand.gpg | sudo tee /etc/apt/keyrings/wand.gpg &gt;/dev/null
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/wand.gpg] https://beli0135-groove.github.io/wand/apt stable main" | sudo tee /etc/apt/sources.list.d/wand.list &gt;/dev/null
+          sudo apt update
+          sudo apt install wand</code></pre>
+          <p>Files: <a href="apt/dists/stable/InRelease">InRelease</a>,
+          <a href="apt/dists/stable/main/binary-amd64/Packages">Packages</a>,
+          <a href="apt/wand.gpg">signing key</a>.</p>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
