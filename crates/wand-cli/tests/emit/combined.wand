@@ -1,0 +1,9 @@
+read.text "note.txt" into $text
+parse.json $text into $data
+try
+  win.find "Save" into $dlg
+else
+  print $error.message
+end
+screen.pixel 1 2 into $color
+print $color

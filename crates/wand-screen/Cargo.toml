@@ -1,0 +1,19 @@
+[package]
+name = "wand-screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures.workspace = true
+png = "0.18"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wand-desktop = { path = "../wand-desktop" }
+x11rb.workspace = true
+zbus = "5"
+
+[lints]
+workspace = true

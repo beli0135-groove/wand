@@ -1,8 +1,8 @@
 use crate::Script;
 use crate::ast::{
-    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, LoadWait, MouseClick, Part,
-    SelectBy, Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect,
-    WebWait,
+    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, HttpReq, LoadWait,
+    MouseClick, Part, SelectBy, Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen,
+    WebRead, WebSelect, WebTab, WebWait,
 };
 use crate::error::SyntaxError;
 use crate::parser::parse;
@@ -144,8 +144,62 @@ fn push_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             push_end(out, indent, end_leading, end_trailing);
         }
+        StmtKind::For {
+            first,
+            second,
+            iterable,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            push_indent(out, indent);
+            out.push_str("for $");
+            out.push_str(first);
+            if let Some(name) = second {
+                out.push_str(", $");
+                out.push_str(name);
+            }
+            out.push_str(" in ");
+            push_expr(out, iterable, 0, false);
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in body {
+                push_stmt(out, child, indent + 1);
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
+        StmtKind::Try {
+            body,
+            else_body,
+            else_leading,
+            else_trailing,
+            end_leading,
+            end_trailing,
+            ..
+        } => {
+            push_indent(out, indent);
+            out.push_str("try");
+            push_trailing(out, &stmt.trailing);
+            out.push('\n');
+            for child in body {
+                push_stmt(out, child, indent + 1);
+            }
+            for line in else_leading {
+                push_comment(out, line, indent);
+            }
+            push_indent(out, indent);
+            out.push_str("else");
+            push_trailing(out, else_trailing);
+            out.push('\n');
+            for child in else_body {
+                push_stmt(out, child, indent + 1);
+            }
+            push_end(out, indent, end_leading, end_trailing);
+        }
         StmtKind::Shell {
             lines,
+            into,
+            status,
             end_trailing,
         } => {
             push_indent(out, indent);
@@ -163,6 +217,14 @@ fn push_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             push_indent(out, indent);
             out.push_str("@endshell");
+            if let Some(name) = into {
+                out.push_str(" into $");
+                out.push_str(name);
+            }
+            if let Some(name) = status {
+                out.push_str(" status=$");
+                out.push_str(name);
+            }
             push_trailing(out, end_trailing);
             out.push('\n');
         }
@@ -358,6 +420,9 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
         StmtKind::WebEval(eval) => {
             out.push_str("web.eval ");
             push_expr(out, &eval.source, 0, false);
+            if eval.json {
+                out.push_str(" json");
+            }
             if let Some(into) = &eval.into {
                 push_into(out, into);
             }
@@ -374,6 +439,69 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             }
         }
         StmtKind::WebBringToFront => out.push_str("web.bring_to_front"),
+        StmtKind::WebTabs { into } => {
+            out.push_str("web.tabs");
+            push_into(out, into);
+        }
+        StmtKind::WebTab(tab) => {
+            out.push_str("web.tab");
+            match tab {
+                WebTab::Index(index) => {
+                    out.push(' ');
+                    push_expr(out, index, 0, false);
+                }
+                WebTab::Title(title) => {
+                    out.push_str(" title=");
+                    push_expr(out, title, 0, false);
+                }
+                WebTab::Url(url) => {
+                    out.push_str(" url=");
+                    push_expr(out, url, 0, false);
+                }
+                WebTab::New(url) => {
+                    out.push_str(" new ");
+                    push_expr(out, url, 0, false);
+                }
+                WebTab::Close => out.push_str(" close"),
+            }
+        }
+        StmtKind::WebFrame { main, selector } => {
+            out.push_str("web.frame");
+            if *main {
+                out.push_str(" main");
+            } else if let Some(selector) = selector {
+                out.push(' ');
+                push_expr(out, selector, 0, false);
+            }
+        }
+        StmtKind::WebDialog { accept, prompt } => {
+            out.push_str(if *accept {
+                "web.dialog accept"
+            } else {
+                "web.dialog dismiss"
+            });
+            if let Some(prompt) = prompt {
+                out.push_str(" prompt=");
+                push_expr(out, prompt, 0, false);
+            }
+        }
+        StmtKind::WebUpload { selector, paths } => {
+            out.push_str("web.upload ");
+            push_expr(out, selector, 0, false);
+            for path in paths {
+                out.push(' ');
+                push_expr(out, path, 0, false);
+            }
+        }
+        StmtKind::WebDownload { dir, timeout, into } => {
+            out.push_str("web.download");
+            if let Some(dir) = dir {
+                out.push_str(" dir=");
+                push_expr(out, dir, 0, false);
+            }
+            push_dur_opt(out, "timeout", *timeout, DurationMs::from_millis(60_000));
+            push_into(out, into);
+        }
         StmtKind::MouseClick(click) => push_mouse(out, click),
         StmtKind::MouseDown(hold) => push_hold(out, "mouse.down", hold.button),
         StmtKind::MouseUp(hold) => push_hold(out, "mouse.up", hold.button),
@@ -501,6 +629,161 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             out.push_str("win.minimize ");
             push_expr(out, target, 0, false);
         }
+        StmtKind::WinMove { target, x, y } => {
+            out.push_str("win.move ");
+            push_expr(out, target, 0, false);
+            out.push(' ');
+            push_expr(out, x, 0, false);
+            out.push(' ');
+            push_expr(out, y, 0, false);
+        }
+        StmtKind::WinResize { target, w, h } => {
+            out.push_str("win.resize ");
+            push_expr(out, target, 0, false);
+            out.push(' ');
+            push_expr(out, w, 0, false);
+            out.push(' ');
+            push_expr(out, h, 0, false);
+        }
+        StmtKind::WinMaximize { target, on } => {
+            out.push_str("win.maximize ");
+            push_expr(out, target, 0, false);
+            if !*on {
+                out.push_str(" off");
+            }
+        }
+        StmtKind::WinWorkspace { target, workspace } => {
+            out.push_str("win.workspace ");
+            push_expr(out, target, 0, false);
+            out.push(' ');
+            push_expr(out, workspace, 0, false);
+        }
+        StmtKind::ScreenShot { path, region } => {
+            out.push_str("screen.shot ");
+            push_expr(out, path, 0, false);
+            push_region(out, region);
+        }
+        StmtKind::ScreenPixel { x, y, into } => {
+            out.push_str("screen.pixel ");
+            push_expr(out, x, 0, false);
+            out.push(' ');
+            push_expr(out, y, 0, false);
+            push_into(out, into);
+        }
+        StmtKind::ScreenFind {
+            path,
+            region,
+            threshold,
+            timeout,
+            exact,
+            into,
+        } => {
+            out.push_str("screen.find ");
+            push_expr(out, path, 0, false);
+            push_region(out, region);
+            if *threshold != 900 {
+                out.push_str(" threshold=");
+                out.push_str(&threshold.to_string());
+            }
+            push_dur_opt(out, "timeout", *timeout, DurationMs::from_millis(0));
+            if *exact {
+                out.push_str(" exact");
+            }
+            push_into(out, into);
+        }
+        StmtKind::UiFind {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            out.push_str("ui.find ");
+            push_expr(out, name, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+            push_into(out, into);
+        }
+        StmtKind::UiExists {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            out.push_str("ui.exists ");
+            push_expr(out, name, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+            push_into(out, into);
+        }
+        StmtKind::UiWait {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            timeout,
+            into,
+        } => {
+            out.push_str("ui.wait ");
+            push_expr(out, name, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+            push_dur_opt(out, "timeout", *timeout, DurationMs::from_millis(10_000));
+            push_into(out, into);
+        }
+        StmtKind::UiClick {
+            target,
+            role,
+            app,
+            index,
+            exact,
+            via,
+        } => {
+            out.push_str("ui.click ");
+            push_expr(out, target, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+            match via {
+                crate::UiVia::Action => out.push_str(" via=action"),
+                crate::UiVia::Mouse => out.push_str(" via=mouse"),
+                crate::UiVia::Auto => {}
+            }
+        }
+        StmtKind::UiType {
+            name,
+            text,
+            role,
+            app,
+            index,
+            exact,
+        } => {
+            out.push_str("ui.type ");
+            push_expr(out, name, 0, false);
+            out.push(' ');
+            push_expr(out, text, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+        }
+        StmtKind::UiRead {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            out.push_str("ui.read ");
+            push_expr(out, name, 0, false);
+            push_ui_opts(out, role, app, index, *exact);
+            push_into(out, into);
+        }
+        StmtKind::UiList { app, into } => {
+            out.push_str("ui.list");
+            if let Some(app) = app {
+                out.push_str(" app=");
+                push_expr(out, app, 0, false);
+            }
+            push_into(out, into);
+        }
         StmtKind::WinGuard(guard) => {
             out.push_str("win.guard ");
             push_expr(out, &guard.target, 0, false);
@@ -515,10 +798,111 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             push_dur_opt(out, "timeout", guard.timeout, DEFAULT_GUARD);
         }
         StmtKind::WinGuardOff => out.push_str("win.guard off"),
+        StmtKind::Http(req) => push_http(out, req),
+        StmtKind::ClipGet { into } => {
+            out.push_str("clip.get");
+            push_into(out, into);
+        }
+        StmtKind::ClipSet { text } => {
+            out.push_str("clip.set ");
+            push_expr(out, text, 0, false);
+        }
+        StmtKind::ClipClear => out.push_str("clip.clear"),
+        StmtKind::ReadText { path, into } => {
+            out.push_str("read.text ");
+            push_expr(out, path, 0, false);
+            push_into(out, into);
+        }
+        StmtKind::ReadLines { path, into } => {
+            out.push_str("read.lines ");
+            push_expr(out, path, 0, false);
+            push_into(out, into);
+        }
+        StmtKind::ReadJson {
+            path,
+            into,
+            floats_error,
+        } => {
+            out.push_str("read.json ");
+            push_expr(out, path, 0, false);
+            push_into(out, into);
+            if *floats_error {
+                out.push_str(" floats=error");
+            }
+        }
+        StmtKind::ReadCsv {
+            path,
+            into,
+            header,
+            delimiter,
+        } => {
+            out.push_str("read.csv ");
+            push_expr(out, path, 0, false);
+            push_into(out, into);
+            if !*header {
+                out.push_str(" header=false");
+            }
+            if *delimiter != ',' {
+                out.push_str(" delimiter=");
+                if *delimiter == '\t' {
+                    push_lit(out, "\\t");
+                } else {
+                    push_lit(out, &delimiter.to_string());
+                }
+            }
+        }
+        StmtKind::ParseJson {
+            text,
+            into,
+            floats_error,
+        } => {
+            out.push_str("parse.json ");
+            push_expr(out, text, 0, false);
+            push_into(out, into);
+            if *floats_error {
+                out.push_str(" floats=error");
+            }
+        }
+        StmtKind::Append { list, value } => {
+            out.push_str("append &$");
+            out.push_str(list);
+            out.push(' ');
+            push_expr(out, value, 0, false);
+        }
+        StmtKind::WinExists { title, class, into } => {
+            out.push_str("win.exists ");
+            push_expr(out, title, 0, false);
+            if let Some(class) = class {
+                out.push_str(" class=");
+                push_expr(out, class, 0, false);
+            }
+            push_into(out, into);
+        }
+        StmtKind::WebExists {
+            selector,
+            state,
+            timeout,
+            into,
+        } => {
+            out.push_str("web.exists ");
+            push_expr(out, selector, 0, false);
+            if *state != ElementState::Attached {
+                out.push_str(" state=");
+                out.push_str(match state {
+                    ElementState::Visible => "visible",
+                    ElementState::Hidden => "hidden",
+                    ElementState::Attached => "attached",
+                });
+            }
+            push_dur_opt(out, "timeout", *timeout, DurationMs::from_millis(0));
+            push_into(out, into);
+        }
         StmtKind::Shell { .. }
         | StmtKind::If { .. }
         | StmtKind::RepeatCount { .. }
-        | StmtKind::RepeatWhile { .. } => {}
+        | StmtKind::RepeatWhile { .. }
+        | StmtKind::For { .. }
+        | StmtKind::Try { .. } => {}
     }
 }
 
@@ -571,6 +955,44 @@ fn push_fill(out: &mut String, fill: &WebFill) {
     push_dur_opt(out, "timeout", fill.timeout, DEFAULT_TIMEOUT);
     if fill.secret {
         out.push_str(" secret");
+    }
+}
+
+fn push_ui_opts(
+    out: &mut String,
+    role: &Option<Expr>,
+    app: &Option<Expr>,
+    index: &Option<Expr>,
+    exact: bool,
+) {
+    if let Some(role) = role {
+        out.push_str(" role=");
+        push_expr(out, role, 0, false);
+    }
+    if let Some(app) = app {
+        out.push_str(" app=");
+        push_expr(out, app, 0, false);
+    }
+    if let Some(index) = index {
+        out.push_str(" index=");
+        push_expr(out, index, 0, false);
+    }
+    if exact {
+        out.push_str(" exact");
+    }
+}
+
+fn push_region(out: &mut String, region: &Option<(Expr, Expr, Expr, Expr)>) {
+    if let Some((x, y, w, h)) = region
+        && let (
+            Expr::Int { value: x, .. },
+            Expr::Int { value: y, .. },
+            Expr::Int { value: w, .. },
+            Expr::Int { value: h, .. },
+        ) = (x, y, w, h)
+    {
+        out.push_str(" region=");
+        out.push_str(&format!("{x},{y},{w},{h}"));
     }
 }
 
@@ -644,6 +1066,47 @@ fn push_hold(out: &mut String, name: &str, button: Button) {
 fn push_into(out: &mut String, name: &str) {
     out.push_str(" into $");
     out.push_str(name);
+}
+
+fn push_http(out: &mut String, req: &HttpReq) {
+    out.push_str("http.");
+    out.push_str(req.method.as_str());
+    out.push(' ');
+    push_expr(out, &req.url, 0, false);
+    if let Some(body) = &req.body {
+        out.push_str(" body=");
+        push_expr(out, body, 0, false);
+    }
+    if let Some(json_body) = &req.json_body {
+        out.push_str(" json_body=");
+        push_expr(out, json_body, 0, false);
+    }
+    for header in &req.headers {
+        out.push_str(" header=");
+        push_expr(out, header, 0, false);
+    }
+    if let Some(headers) = &req.headers_map {
+        out.push_str(" headers=");
+        push_expr(out, headers, 0, false);
+    }
+    if let Some(query) = &req.query {
+        out.push_str(" query=");
+        push_expr(out, query, 0, false);
+    }
+    push_dur_opt(out, "timeout", req.timeout, DurationMs::from_millis(30_000));
+    if !req.follow {
+        out.push_str(" follow=false");
+    }
+    if req.json {
+        out.push_str(" json");
+    }
+    if req.floats_error {
+        out.push_str(" floats=error");
+    }
+    if req.fail {
+        out.push_str(" fail=true");
+    }
+    push_into(out, &req.into);
 }
 
 fn push_dur_opt(out: &mut String, name: &str, dur: DurationMs, default: DurationMs) {
@@ -748,6 +1211,10 @@ fn push_expr_body(out: &mut String, expr: &Expr) {
             out.push('}');
         }
         Expr::Now { .. } => out.push_str("now()"),
+        Expr::Builtin { name, args, .. } => {
+            out.push_str(name);
+            push_call_args(out, args);
+        }
         Expr::Field { base, field, .. } => {
             push_expr(out, base, FIELD_PREC, false);
             out.push('.');
@@ -983,6 +1450,22 @@ mod tests {
             formatted,
             "web.open\nweb.click \"#ok\"\nmouse.move 1 2\nexit\nkb.hotkey ctrl+shift+t\n"
         );
+        let placed = format_source(
+            "win.move \"Notes\" 1 2\nwin.maximize \"Notes\" off\nscreen.find \"a.png\" threshold=900 timeout=0s into $hit\n",
+        )
+        .unwrap();
+        assert_eq!(
+            placed,
+            "win.move \"Notes\" 1 2\nwin.maximize \"Notes\" off\nscreen.find \"a.png\" into $hit\n"
+        );
+        let ui = format_source(
+            "ui.find \"Save\" role=button into $el\nui.wait \"Save\" timeout=10s into $el\nui.click \"Save\" via=action\nui.list into $els\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ui,
+            "ui.find \"Save\" role=\"button\" into $el\nui.wait \"Save\" into $el\nui.click \"Save\" via=action\nui.list into $els\n"
+        );
     }
 
     #[test]
@@ -1047,5 +1530,32 @@ mod tests {
     fn a_script_that_does_not_parse_is_not_rewritten() {
         let err = format_source("if $ok\n").unwrap_err();
         assert!(err[0].message.contains("unclosed if"));
+    }
+
+    #[test]
+    fn v11_forms_format_canonically() {
+        let source = "read.csv \"a.csv\" into $rows header=true delimiter=\",\"\n@shell\necho hi\n@endshell into $out status=$code\nfor $i,$item in $items\nappend &$items $item\nend\ntry\nassert false\nelse\nend\n$len=len($items)\n";
+        let formatted = format_source(source).unwrap();
+        assert!(formatted.contains("read.csv \"a.csv\" into $rows\n"));
+        assert!(formatted.contains("@endshell into $out status=$code\n"));
+        assert!(formatted.contains("for $i, $item in $items\n"));
+        assert!(formatted.contains("  append &$items $item\n"));
+        assert!(formatted.contains("try\n  assert false\nelse\nend\n"));
+        assert!(formatted.contains("$len = len($items)\n"));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        let browser = format_source("web.tabs into $tabs\nweb.tab title=\"Inbox\"\nweb.frame main\nweb.dialog accept prompt=\"hi\"\nweb.upload \"#file\" \"a.pdf\"\nweb.download timeout=60s into $path\n").unwrap();
+        assert!(browser.contains("web.tabs into $tabs\n"));
+        assert!(browser.contains("web.tab title=\"Inbox\"\n"));
+        assert!(browser.contains("web.frame main\n"));
+        assert!(browser.contains("web.dialog accept prompt=\"hi\"\n"));
+        assert!(browser.contains("web.download into $path\n"));
+        let v12 = format_source("http.get \"https://example.test\" timeout=30s follow=true fail=false into $resp\nhttp.post \"https://example.test\" json_body=$data header=\"Accept: application/json\" into $resp\nclip.get into $text\nclip.set \"hi\"\nclip.clear\n$ok=regex_match(\"a\",\"a\")\n").unwrap();
+        assert!(v12.contains("http.get \"https://example.test\" into $resp\n"));
+        assert!(v12.contains("http.post \"https://example.test\" json_body=$data header=\"Accept: application/json\" into $resp\n"));
+        assert!(v12.contains("clip.get into $text\n"));
+        assert!(v12.contains("clip.set \"hi\"\n"));
+        assert!(v12.contains("clip.clear\n"));
+        assert!(v12.contains("$ok = regex_match(\"a\", \"a\")\n"));
+        assert_eq!(format_source(&v12).unwrap(), v12);
     }
 }

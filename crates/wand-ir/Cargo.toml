@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex.workspace = true
 thiserror.workspace = true
 wand-desktop = { path = "../wand-desktop" }
 wand-syntax = { path = "../wand-syntax" }

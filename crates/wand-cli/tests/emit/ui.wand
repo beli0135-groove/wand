@@ -1,0 +1,8 @@
+ui.find "Save" role=button app="Kate" into $el
+ui.exists "Save" into $ok
+ui.wait "Save" timeout=1s into $el
+ui.click $el
+ui.type "Search" "hello"
+ui.read "Status" into $text
+ui.list app="Kate" into $els
+print $text

@@ -1,0 +1,26 @@
+$ok = regex_match("abc", "b.")
+$hit = regex_find("abc", "b.")
+$miss = regex_find("abc", "z")
+$groups = regex_groups("ab", "(a)(b)")
+$opt = regex_groups("a", "(a)(b)?")
+$found = regex_find_all("aba", "a")
+$out = regex_replace("ab", "(a)(b)", "$2$1")
+print str($ok)
+print $hit
+print str($miss)
+print str($groups)
+print str($opt)
+print str($found)
+print $out
+$pat = "("
+try
+  print regex_find("a", $pat)
+else
+  print $error.line
+end
+clip.set "hello-clip"
+clip.get into $text
+print $text
+clip.clear
+clip.get into $empty
+print str($empty)

@@ -7,7 +7,7 @@
 # the rpmbuild SOURCES directory.
 
 Name:           wand
-Version:        1.0.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Scripting language for Linux desktop and browser automation
 
@@ -52,7 +52,7 @@ cargo build --release --locked --offline -p wand-cli
 %install
 install -Dpm0755 target/release/wand %{buildroot}%{_bindir}/wand
 strip --strip-all %{buildroot}%{_bindir}/wand
-# v1.0.0 ships no man pages, shell completions, or desktop files.
+# v1.2.0 ships no man pages, shell completions, or desktop files.
 
 %check
 cargo test --locked --offline
@@ -63,5 +63,8 @@ cargo test --locked --offline
 %{_bindir}/wand
 
 %changelog
-* Mon Dec 21 2026 Emil Beli <beli0135@gmail.com> - 1.0.0-1
-- Wand 1.0.0
+* Tue Dec 22 2026 Emil Beli <beli0135@gmail.com> - 1.2.0-1
+- Wand 1.2.0
+
+* Tue Dec 22 2026 Emil Beli <beli0135@gmail.com> - 1.1.0-1
+- Wand 1.1.0

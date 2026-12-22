@@ -13,7 +13,10 @@ mod uinput;
 mod wlroots;
 mod xtest;
 
-pub use clipboard::MemoryClipboard;
+pub use clipboard::{
+    MemoryClipboard, clipboard_clear, clipboard_get, clipboard_set, clipboard_status,
+    set_clipboard_test_env,
+};
 pub use curve::{sample_curve, sample_line};
 pub use error::DesktopError;
 pub use evdev::KeyCode;
@@ -24,6 +27,7 @@ pub use probe::{
     BackendChoice, BackendKind, SessionKind, SessionSnapshot, select_backend, uinput_hint,
     uinput_is_writable,
 };
+pub use screen::{OutputLayout, desktop_outputs};
 pub use uinput::UinputDesktop;
 pub use wlroots::{WlrootsDesktop, WlrootsGlobals, classify_globals};
 pub use xtest::XTestDesktop;

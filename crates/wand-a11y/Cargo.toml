@@ -1,0 +1,15 @@
+[package]
+name = "wand-a11y"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+atspi = "0.30"
+thiserror.workspace = true
+tokio.workspace = true
+zbus = "5"
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+win.find "Notes" class="kate" into $win
+win.wait "Notes" timeout=1s into $win
+win.move $win 10 20
+win.resize $win 800 600
+win.maximize $win off
+win.workspace $win 2
+print $win.x

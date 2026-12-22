@@ -188,3 +188,66 @@ fn demo_script_checks_and_runs_without_a_browser() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dry_run_ui_commands_do_not_need_the_accessibility_bus() {
+    let dir = std::env::temp_dir().join(format!("wand-ui-dry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ui.wand");
+    std::fs::write(
+        &file,
+        "ui.find \"Save\" into $el\nprint $el.name\nui.exists \"Save\" into $ok\nprint $ok\n",
+    )
+    .unwrap();
+    let output = wand()
+        .arg("run")
+        .arg("--dry-run")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Save"), "{stdout}");
+    assert!(stdout.contains("true"), "{stdout}");
+    let missing = dir.join("missing.wand");
+    std::fs::write(&missing, "read.text \"/no/such/wand-file\" into $text\n").unwrap();
+    let failed = wand()
+        .arg("run")
+        .arg("--dry-run")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("cannot read"), "{stderr}");
+    let bad = dir.join("bad.wand");
+    std::fs::write(&bad, "try\nprint 1\nend\n").unwrap();
+    let check = wand().arg("check").arg(&bad).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("else"), "{stderr}");
+    let typed = dir.join("typed.wand");
+    std::fs::write(&typed, "$text = \"no\"\nappend &$text 1\n").unwrap();
+    let check = wand().arg("check").arg(&typed).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("append needs a list"), "{stderr}");
+    let bad_regex = dir.join("regex.wand");
+    std::fs::write(&bad_regex, "$ok = regex_match(\"a\", \"(\")\n").unwrap();
+    let check = wand().arg("check").arg(&bad_regex).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("invalid regex"), "{stderr}");
+    let missing_http = dir.join("http.wand");
+    std::fs::write(&missing_http, "http.get \"http://127.0.0.1/\"\n").unwrap();
+    let check = wand().arg("check").arg(&missing_http).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("into"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

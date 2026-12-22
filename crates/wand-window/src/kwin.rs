@@ -20,6 +20,20 @@ struct ListedWindow {
     title: String,
     class: String,
     pid: i32,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    w: Option<i32>,
+    #[serde(default)]
+    h: Option<i32>,
+    #[serde(default)]
+    minimized: Option<bool>,
+    #[serde(default)]
+    maximized: Option<bool>,
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 struct Bridge {
@@ -65,11 +79,19 @@ impl KwinWindow {
 const wins = workspace.windowList();
 const out = [];
 for (const w of wins) {
+  const geo = w.frameGeometry;
   out.push({
     handle: String(w.internalId),
     title: String(w.caption),
     class: String(w.resourceClass),
-    pid: w.pid
+    pid: w.pid,
+    x: geo ? geo.x : null,
+    y: geo ? geo.y : null,
+    w: geo ? geo.width : null,
+    h: geo ? geo.height : null,
+    minimized: !!w.minimized,
+    maximized: w.maximizeMode === 3,
+    workspace: w.desktops && w.desktops.length ? String(w.desktops[0]) : null
   });
 }
 const active = workspace.activeWindow;
@@ -178,11 +200,21 @@ callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", payload);
     }
 
     fn info_from(window: ListedWindow) -> WindowInfo {
+        let geometry = match (window.x, window.y, window.w, window.h) {
+            (Some(x), Some(y), Some(w), Some(h)) => Some(crate::Rect { x, y, w, h }),
+            _ => None,
+        };
         WindowInfo {
             title: window.title,
             class: window.class,
             pid: window.pid,
             handle: window.handle,
+            geometry,
+            focused: None,
+            minimized: window.minimized,
+            maximized: window.maximized,
+            workspace: window.workspace,
+            tiled: None,
         }
     }
 }
@@ -277,7 +309,16 @@ callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
 
     async fn list(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
         let listed = self.snapshot().await?;
-        Ok(listed.windows.into_iter().map(Self::info_from).collect())
+        let active = listed.active.clone();
+        Ok(listed
+            .windows
+            .into_iter()
+            .map(|window| {
+                let mut info = Self::info_from(window);
+                info.focused = Some(info.handle == active);
+                info
+            })
+            .collect())
     }
 
     async fn close(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
@@ -309,6 +350,95 @@ callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
         self.run_script(script, Some(&handle)).await?;
         Ok(())
     }
+
+    async fn move_to(&mut self, target: &WindowTarget, x: i32, y: i32) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let script = format!(
+            r#"
+for (const w of workspace.windowList()) {{
+  if (String(w.internalId) === HANDLE) {{
+    const g = w.frameGeometry;
+    w.frameGeometry = {{ x: {x}, y: {y}, width: g.width, height: g.height }};
+    break;
+  }}
+}}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#
+        );
+        self.run_script(&script, Some(&handle)).await?;
+        Ok(())
+    }
+
+    async fn resize(&mut self, target: &WindowTarget, w: i32, h: i32) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let script = format!(
+            r#"
+for (const w of workspace.windowList()) {{
+  if (String(w.internalId) === HANDLE) {{
+    const g = w.frameGeometry;
+    w.frameGeometry = {{ x: g.x, y: g.y, width: {w}, height: {h} }};
+    break;
+  }}
+}}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#
+        );
+        self.run_script(&script, Some(&handle)).await?;
+        Ok(())
+    }
+
+    async fn maximize(&mut self, target: &WindowTarget, on: bool) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let flag = if on { "true" } else { "false" };
+        let script = format!(
+            r#"
+for (const w of workspace.windowList()) {{
+  if (String(w.internalId) === HANDLE) {{
+    w.setMaximize({flag}, {flag});
+    break;
+  }}
+}}
+callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+"#
+        );
+        self.run_script(&script, Some(&handle)).await?;
+        Ok(())
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        let handle = self.handle_of(target).await?;
+        let quoted =
+            serde_json::to_string(workspace).map_err(|err| WindowError::new(err.to_string()))?;
+        let script = format!(
+            r#"
+const wanted = {quoted};
+let desktop = null;
+for (const d of workspace.desktops) {{
+  if (String(d) === wanted || String(d.id) === wanted || String(d.name) === wanted || String(d.x11DesktopNumber) === wanted) {{
+    desktop = d;
+    break;
+  }}
+}}
+if (!desktop) {{
+  callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "error:no workspace matching " + wanted);
+}} else {{
+  for (const w of workspace.windowList()) {{
+    if (String(w.internalId) === HANDLE) {{
+      w.desktops = [desktop];
+      break;
+    }}
+  }}
+  callDBus(SERVICE, "/dev/wand/Window", "dev.wand.Window", "reply", "ok");
+}}
+"#
+        );
+        self.run_script(&script, Some(&handle)).await?;
+        Ok(())
+    }
 }
 
 impl KwinWindow {
@@ -333,7 +463,10 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let mut windows = super::KwinWindow::connect().await.expect("kwin");
-            windows.list().await.expect("list");
+            let windows_listed = windows.list().await.expect("list");
+            for window in windows_listed {
+                let _ = window.geometry;
+            }
         });
     }
 }

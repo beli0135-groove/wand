@@ -1,0 +1,9 @@
+$items = []
+append &$items "Ada"
+$count = len($items)
+$part = substr("Wand", 0, 2)
+for $item in $items
+  print $item
+end
+print $count
+print $part

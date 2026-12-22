@@ -6,13 +6,17 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 tokio.workspace = true
 wand-browser = { path = "../wand-browser" }
 wand-desktop = { path = "../wand-desktop" }
 wand-ir = { path = "../wand-ir" }
 wand-syntax = { path = "../wand-syntax" }
+wand-a11y = { path = "../wand-a11y" }
+wand-screen = { path = "../wand-screen" }
 wand-window = { path = "../wand-window" }
 
 [lints]
