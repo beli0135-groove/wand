@@ -1,8 +1,8 @@
 use crate::Script;
 use crate::ast::{
-    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, LoadWait, MouseClick, Part,
-    SelectBy, Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen, WebRead, WebSelect,
-    WebTab, WebWait,
+    BinOp, Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, HttpReq, LoadWait,
+    MouseClick, Part, SelectBy, Stmt, StmtKind, UnaryOp, WebClick, WebFill, WebGoto, WebOpen,
+    WebRead, WebSelect, WebTab, WebWait,
 };
 use crate::error::SyntaxError;
 use crate::parser::parse;
@@ -798,6 +798,16 @@ fn push_simple(out: &mut String, kind: &StmtKind) {
             push_dur_opt(out, "timeout", guard.timeout, DEFAULT_GUARD);
         }
         StmtKind::WinGuardOff => out.push_str("win.guard off"),
+        StmtKind::Http(req) => push_http(out, req),
+        StmtKind::ClipGet { into } => {
+            out.push_str("clip.get");
+            push_into(out, into);
+        }
+        StmtKind::ClipSet { text } => {
+            out.push_str("clip.set ");
+            push_expr(out, text, 0, false);
+        }
+        StmtKind::ClipClear => out.push_str("clip.clear"),
         StmtKind::ReadText { path, into } => {
             out.push_str("read.text ");
             push_expr(out, path, 0, false);
@@ -1056,6 +1066,47 @@ fn push_hold(out: &mut String, name: &str, button: Button) {
 fn push_into(out: &mut String, name: &str) {
     out.push_str(" into $");
     out.push_str(name);
+}
+
+fn push_http(out: &mut String, req: &HttpReq) {
+    out.push_str("http.");
+    out.push_str(req.method.as_str());
+    out.push(' ');
+    push_expr(out, &req.url, 0, false);
+    if let Some(body) = &req.body {
+        out.push_str(" body=");
+        push_expr(out, body, 0, false);
+    }
+    if let Some(json_body) = &req.json_body {
+        out.push_str(" json_body=");
+        push_expr(out, json_body, 0, false);
+    }
+    for header in &req.headers {
+        out.push_str(" header=");
+        push_expr(out, header, 0, false);
+    }
+    if let Some(headers) = &req.headers_map {
+        out.push_str(" headers=");
+        push_expr(out, headers, 0, false);
+    }
+    if let Some(query) = &req.query {
+        out.push_str(" query=");
+        push_expr(out, query, 0, false);
+    }
+    push_dur_opt(out, "timeout", req.timeout, DurationMs::from_millis(30_000));
+    if !req.follow {
+        out.push_str(" follow=false");
+    }
+    if req.json {
+        out.push_str(" json");
+    }
+    if req.floats_error {
+        out.push_str(" floats=error");
+    }
+    if req.fail {
+        out.push_str(" fail=true");
+    }
+    push_into(out, &req.into);
 }
 
 fn push_dur_opt(out: &mut String, name: &str, dur: DurationMs, default: DurationMs) {
@@ -1498,5 +1549,13 @@ mod tests {
         assert!(browser.contains("web.frame main\n"));
         assert!(browser.contains("web.dialog accept prompt=\"hi\"\n"));
         assert!(browser.contains("web.download into $path\n"));
+        let v12 = format_source("http.get \"https://example.test\" timeout=30s follow=true fail=false into $resp\nhttp.post \"https://example.test\" json_body=$data header=\"Accept: application/json\" into $resp\nclip.get into $text\nclip.set \"hi\"\nclip.clear\n$ok=regex_match(\"a\",\"a\")\n").unwrap();
+        assert!(v12.contains("http.get \"https://example.test\" into $resp\n"));
+        assert!(v12.contains("http.post \"https://example.test\" json_body=$data header=\"Accept: application/json\" into $resp\n"));
+        assert!(v12.contains("clip.get into $text\n"));
+        assert!(v12.contains("clip.set \"hi\"\n"));
+        assert!(v12.contains("clip.clear\n"));
+        assert!(v12.contains("$ok = regex_match(\"a\", \"a\")\n"));
+        assert_eq!(format_source(&v12).unwrap(), v12);
     }
 }

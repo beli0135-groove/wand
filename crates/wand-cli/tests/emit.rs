@@ -12,9 +12,9 @@ fn emit_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/emit")
 }
 
-fn fixtures() -> [&'static str; 9] {
+fn fixtures() -> [&'static str; 10] {
     [
-        "read", "lang", "try", "screen", "ui", "win", "web", "combined", "plain",
+        "read", "lang", "try", "screen", "ui", "win", "web", "combined", "plain", "v12",
     ]
 }
 
@@ -268,6 +268,199 @@ fn emitted_language_scripts_match_wand_run() {
         .output()
         .unwrap();
     assert!(!py.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_clip_tool(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+fn serve_http() -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST ") {
+                    "{\"posted\":true}"
+                } else {
+                    "{\"n\":1,\"f\":1.5}"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        }
+    });
+    (format!("http://{addr}/item"), handle)
+}
+
+#[test]
+fn emit_v12_matches_wand_run_for_http_regex_and_clipboard() {
+    if !python3_available() {
+        eprintln!("skipping v12 emit parity: python3 is not available");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("wand-emit-v12-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("store");
+    write_clip_tool(
+        &dir.join("wl-copy"),
+        &format!("#!/bin/sh\ncat > '{}'\n", store.display()),
+    );
+    write_clip_tool(
+        &dir.join("wl-paste"),
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then cat '{}'; else exit 1; fi\n",
+            store.display(),
+            store.display()
+        ),
+    );
+    write_clip_tool(
+        &dir.join("xclip"),
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-o\" ]; then\n    if [ -f '{0}' ]; then cat '{0}'; else exit 1; fi\n    exit 0\n  fi\ndone\ncat > '{0}'\n",
+            store.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let regex = emit_dir().join("v12.wand");
+    let regex_py = dir.join("v12.py");
+    fs::copy(&regex, dir.join("v12.wand")).unwrap();
+    let emitted = wand()
+        .env("PATH", &path)
+        .env("WAYLAND_DISPLAY", "wand-test")
+        .env_remove("DISPLAY")
+        .arg("emit")
+        .arg(dir.join("v12.wand"))
+        .arg("-o")
+        .arg(&regex_py)
+        .output()
+        .unwrap();
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let ran = wand()
+        .env("PATH", &path)
+        .env("WAYLAND_DISPLAY", "wand-test")
+        .env_remove("DISPLAY")
+        .arg("run")
+        .arg(dir.join("v12.wand"))
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let py = Command::new("python3")
+        .env("PATH", &path)
+        .env("WAYLAND_DISPLAY", "wand-test")
+        .env_remove("DISPLAY")
+        .arg(&regex_py)
+        .output()
+        .unwrap();
+    assert!(
+        py.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&py.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    assert!(stdout.contains("true"), "{stdout}");
+    assert!(stdout.contains("hello-clip"), "{stdout}");
+    assert!(stdout.contains("17"), "{stdout}");
+
+    let (url, handle) = serve_http();
+    let http = dir.join("fetch.wand");
+    fs::write(
+        &http,
+        format!(
+            "http.get \"{url}\" json into $resp\nprint $resp.status\nprint str($resp.ok)\nprint $resp.json.n\nprint $resp.json.f\nhttp.post \"{url}\" json_body=$resp.json json into $posted\nprint str($posted.json.posted)\n"
+        ),
+    )
+    .unwrap();
+    let http_py = dir.join("fetch.py");
+    let emitted = wand()
+        .arg("emit")
+        .arg(&http)
+        .arg("-o")
+        .arg(&http_py)
+        .output()
+        .unwrap();
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let ran = wand().arg("run").arg(&http).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let py = Command::new("python3").arg(&http_py).output().unwrap();
+    handle.join().unwrap();
+    assert!(
+        py.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&py.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    assert!(stdout.contains("200"), "{stdout}");
+    assert!(stdout.contains("1.5"), "{stdout}");
+
+    let bad = dir.join("badre.wand");
+    fs::write(
+        &bad,
+        "$pat = \"(\"\ntry\n  print regex_find(\"a\", $pat)\nelse\n  print $error.line\nend\n",
+    )
+    .unwrap();
+    let bad_py = dir.join("badre.py");
+    wand()
+        .arg("emit")
+        .arg(&bad)
+        .arg("-o")
+        .arg(&bad_py)
+        .output()
+        .unwrap();
+    let ran = wand().arg("run").arg(&bad).output().unwrap();
+    let py = Command::new("python3").arg(&bad_py).output().unwrap();
+    assert!(ran.status.success());
+    assert!(py.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&py.stdout)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

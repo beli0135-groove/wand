@@ -1,4 +1,6 @@
-use wand_syntax::{BinOp, Button, DurationMs, ElementState, LoadWait, SelectBy, Span, UnaryOp};
+use wand_syntax::{
+    BinOp, Button, DurationMs, ElementState, HttpMethod, LoadWait, SelectBy, Span, UnaryOp,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {
@@ -498,6 +500,31 @@ pub enum OpKind {
     },
     WinGuard(WinGuard),
     WinGuardOff,
+    Http(HttpReq),
+    ClipGet {
+        into: String,
+    },
+    ClipSet {
+        text: Expr,
+    },
+    ClipClear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReq {
+    pub method: HttpMethod,
+    pub url: Expr,
+    pub headers: Vec<Expr>,
+    pub headers_map: Option<Expr>,
+    pub query: Option<Expr>,
+    pub body: Option<Expr>,
+    pub json_body: Option<Expr>,
+    pub timeout: DurationMs,
+    pub follow: bool,
+    pub json: bool,
+    pub floats_error: bool,
+    pub fail: bool,
+    pub into: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

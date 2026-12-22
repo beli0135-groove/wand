@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::Span;
 use crate::ast::{
-    Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, KbType, LoadWait, MouseButton,
-    MouseClick, MouseDrag, MouseMove, MouseScroll, Param, SelectBy, StmtKind, WebClick, WebEval,
-    WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebType,
-    WebWait, WinGuard,
+    Button, CodeExpr, DurationMs, ElementState, Expr, GuardMode, HttpMethod, HttpReq, KbType,
+    LoadWait, MouseButton, MouseClick, MouseDrag, MouseMove, MouseScroll, Param, SelectBy,
+    StmtKind, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen, WebPress, WebRead,
+    WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
 };
 use crate::error::SyntaxError;
 
@@ -386,6 +386,15 @@ pub fn is_builtin(name: &str) -> bool {
             | "web.dialog"
             | "web.upload"
             | "web.download"
+            | "http.get"
+            | "http.post"
+            | "http.put"
+            | "http.patch"
+            | "http.delete"
+            | "http.head"
+            | "clip.get"
+            | "clip.set"
+            | "clip.clear"
     )
 }
 
@@ -409,11 +418,21 @@ pub fn is_builtin_fn(name: &str) -> bool {
             | "substr"
             | "int"
             | "str"
+            | "regex_match"
+            | "regex_find"
+            | "regex_groups"
+            | "regex_find_all"
+            | "regex_replace"
     )
 }
 
 fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, SyntaxError> {
-    let mut bag = Bag::collect(items)?;
+    let repeatable = if path.starts_with("http.") {
+        &["header"][..]
+    } else {
+        &[]
+    };
+    let mut bag = Bag::collect_with(items, repeatable)?;
     let kind = match path {
         "if" => return if_cmd(&mut bag, span),
         "else" => {
@@ -514,6 +533,18 @@ fn lower_command(path: &str, span: Span, items: &[Item]) -> Result<LineKind, Syn
         "web.dialog" => web_dialog(&mut bag, span)?,
         "web.upload" => web_upload(&mut bag, span)?,
         "web.download" => web_download(&mut bag, span)?,
+        "http.get" => http_cmd(&mut bag, span, HttpMethod::Get)?,
+        "http.post" => http_cmd(&mut bag, span, HttpMethod::Post)?,
+        "http.put" => http_cmd(&mut bag, span, HttpMethod::Put)?,
+        "http.patch" => http_cmd(&mut bag, span, HttpMethod::Patch)?,
+        "http.delete" => http_cmd(&mut bag, span, HttpMethod::Delete)?,
+        "http.head" => http_cmd(&mut bag, span, HttpMethod::Head)?,
+        "clip.get" => clip_get(&mut bag, span)?,
+        "clip.set" => clip_set(&mut bag, span)?,
+        "clip.clear" => {
+            bag.empty(span)?;
+            StmtKind::ClipClear
+        }
         _ => return Err(SyntaxError::new(span, format!("unknown command {path}"))),
     };
     Ok(LineKind::Stmt(kind))
@@ -526,17 +557,19 @@ struct Bag<'a> {
     into_var: Option<String>,
     refs: Vec<(String, Span)>,
     opts: BTreeMap<&'a str, (&'a OptVal, Span)>,
+    repeated: Vec<(&'a str, &'a OptVal, Span)>,
     flags: BTreeMap<&'a str, Span>,
 }
 
 impl<'a> Bag<'a> {
-    fn collect(items: &'a [Item]) -> Result<Self, SyntaxError> {
+    fn collect_with(items: &'a [Item], repeatable: &[&str]) -> Result<Self, SyntaxError> {
         let mut exprs = Vec::new();
         let mut words = Vec::new();
         let mut durs = Vec::new();
         let mut into_var = None;
         let mut refs = Vec::new();
         let mut opts = BTreeMap::new();
+        let mut repeated = Vec::new();
         let mut flags = BTreeMap::new();
         let mut index = 0;
         while index < items.len() {
@@ -578,8 +611,14 @@ impl<'a> Bag<'a> {
                 }
                 ItemKind::Opt { name, value } => {
                     let span = items[index].span.clone();
-                    if opts.insert(name.as_str(), (value, span.clone())).is_some() {
-                        return Err(SyntaxError::new(span, format!("repeated option {name}")));
+                    if opts.contains_key(name.as_str()) {
+                        if repeatable.contains(&name.as_str()) {
+                            repeated.push((name.as_str(), value, span));
+                        } else {
+                            return Err(SyntaxError::new(span, format!("repeated option {name}")));
+                        }
+                    } else {
+                        opts.insert(name.as_str(), (value, span));
                     }
                     index += 1;
                 }
@@ -600,6 +639,7 @@ impl<'a> Bag<'a> {
             into_var,
             refs,
             opts,
+            repeated,
             flags,
         })
     }
@@ -609,6 +649,7 @@ impl<'a> Bag<'a> {
             && self.words.is_empty()
             && self.durs.is_empty()
             && self.opts.is_empty()
+            && self.repeated.is_empty()
             && self.flags.is_empty()
             && self.into_var.is_none()
         {
@@ -682,6 +723,11 @@ impl<'a> Bag<'a> {
 
     fn reject_unknown_opts(&self) -> Result<(), SyntaxError> {
         if let Some((name, (_, span))) = self.opts.iter().next() {
+            Err(SyntaxError::new(
+                span.clone(),
+                format!("unknown option {name}"),
+            ))
+        } else if let Some((name, _, span)) = self.repeated.first() {
             Err(SyntaxError::new(
                 span.clone(),
                 format!("unknown option {name}"),
@@ -2223,6 +2269,101 @@ fn web_upload(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
     bag.reject_unknown_opts()?;
     bag.finish(&span)?;
     Ok(StmtKind::WebUpload { selector, paths })
+}
+
+fn clip_get(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let into = take_into(bag, &span, "clip.get")?;
+    bag.finish(&span)?;
+    Ok(StmtKind::ClipGet { into })
+}
+
+fn clip_set(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&[], &span)?;
+    bag.reject_unknown_opts()?;
+    let text = bag.take_expr("text", &span)?.clone();
+    bag.finish(&span)?;
+    Ok(StmtKind::ClipSet { text })
+}
+
+fn http_cmd(bag: &mut Bag<'_>, span: Span, method: HttpMethod) -> Result<StmtKind, SyntaxError> {
+    bag.reject_unknown_flags(&["json"], &span)?;
+    let url = bag.take_expr("url", &span)?.clone();
+    let mut headers = Vec::new();
+    if let Some((value, opt_span)) = bag.opt("header") {
+        headers.push(text_opt(value, opt_span)?);
+    }
+    for (_, value, opt_span) in bag.repeated.drain(..) {
+        headers.push(text_opt(value, opt_span)?);
+    }
+    let headers_map = optional_text_opt(bag, "headers")?;
+    let query = optional_text_opt(bag, "query")?;
+    let body = optional_text_opt(bag, "body")?;
+    let json_body = optional_text_opt(bag, "json_body")?;
+    if body.is_some() && json_body.is_some() {
+        return Err(SyntaxError::new(
+            span.clone(),
+            "http request cannot use both body and json_body",
+        ));
+    }
+    if !method.allows_body() && (body.is_some() || json_body.is_some()) {
+        return Err(SyntaxError::new(
+            span.clone(),
+            format!("http.{} does not take a body", method.as_str()),
+        ));
+    }
+    let timeout = named_timeout(bag, "timeout", DurationMs::from_millis(30_000))?;
+    let follow = bool_opt(bag, "follow", true)?;
+    let fail = bool_opt(bag, "fail", false)?;
+    let json = bag.flag("json");
+    let floats_error = http_floats_flag(bag)?;
+    if floats_error && !json {
+        return Err(SyntaxError::new(
+            span.clone(),
+            "floats= is only valid with the json flag",
+        ));
+    }
+    let into = take_into(bag, &span, &format!("http.{}", method.as_str()))?;
+    bag.reject_unknown_opts()?;
+    bag.finish(&span)?;
+    Ok(StmtKind::Http(HttpReq {
+        method,
+        url,
+        headers,
+        headers_map,
+        query,
+        body,
+        json_body,
+        timeout,
+        follow,
+        json,
+        floats_error,
+        fail,
+        into,
+    }))
+}
+
+fn bool_opt(bag: &mut Bag<'_>, name: &str, default: bool) -> Result<bool, SyntaxError> {
+    match bag.opt(name) {
+        None => Ok(default),
+        Some((OptVal::Word(word), _)) if word == "true" => Ok(true),
+        Some((OptVal::Word(word), _)) if word == "false" => Ok(false),
+        Some((OptVal::Expr(Expr::Bool { value, .. }), _)) => Ok(*value),
+        Some((_, opt_span)) => Err(SyntaxError::new(
+            opt_span,
+            format!("{name} expects true or false"),
+        )),
+    }
+}
+
+fn http_floats_flag(bag: &mut Bag<'_>) -> Result<bool, SyntaxError> {
+    match bag.opt("floats") {
+        None => Ok(false),
+        Some((OptVal::Word(word), _)) if word == "error" => Ok(true),
+        Some((OptVal::Word(word), _)) if word == "string" => Ok(false),
+        Some((_, opt_span)) => Err(SyntaxError::new(opt_span, "floats expects string or error")),
+    }
 }
 
 fn web_download(bag: &mut Bag<'_>, span: Span) -> Result<StmtKind, SyntaxError> {

@@ -332,6 +332,50 @@ pub struct KbType {
     pub delay: DurationMs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Post => "post",
+            Self::Put => "put",
+            Self::Patch => "patch",
+            Self::Delete => "delete",
+            Self::Head => "head",
+        }
+    }
+
+    pub fn allows_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch | Self::Delete)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReq {
+    pub method: HttpMethod,
+    pub url: Expr,
+    pub headers: Vec<Expr>,
+    pub headers_map: Option<Expr>,
+    pub query: Option<Expr>,
+    pub body: Option<Expr>,
+    pub json_body: Option<Expr>,
+    pub timeout: DurationMs,
+    pub follow: bool,
+    pub json: bool,
+    pub floats_error: bool,
+    pub fail: bool,
+    pub into: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StmtKind {
     Assign {
@@ -483,6 +527,14 @@ pub enum StmtKind {
         end_trailing: Option<String>,
     },
     KbType(KbType),
+    Http(HttpReq),
+    ClipGet {
+        into: String,
+    },
+    ClipSet {
+        text: Expr,
+    },
+    ClipClear,
     KbKey {
         key: String,
     },

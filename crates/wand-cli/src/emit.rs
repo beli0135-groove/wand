@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use wand_ir::lower;
-use wand_syntax::{Button, Expr, Part, Stmt, StmtKind, parse};
+use wand_syntax::{Button, Expr, HttpReq, Part, Stmt, StmtKind, parse};
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn emit_python(source: &str, desktop: &str) -> Result<String, String> {
@@ -78,6 +78,17 @@ fn render(desktop: &str, used: &BTreeSet<&str>, body: &str) -> String {
     if used.contains("pathlib") {
         out.push_str("import pathlib\n");
     }
+    if used.contains("re") {
+        out.push_str("import re\n");
+    }
+    if used.contains("wand_http") && !used.iter().any(|name| name.starts_with("wand_screen_")) {
+        out.push_str("import urllib.error\n");
+        out.push_str("import urllib.parse\n");
+        out.push_str("import urllib.request\n");
+    }
+    if used.contains("wand_http") && used.iter().any(|name| name.starts_with("wand_screen_")) {
+        out.push_str("import urllib.error\n");
+    }
     if used.iter().any(|name| name.starts_with("wand_screen_")) {
         out.push_str("import time\n");
         out.push_str("import urllib.parse\n");
@@ -109,6 +120,60 @@ fn render(desktop: &str, used: &BTreeSet<&str>, body: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+fn push_http_stmt(out: &mut String, used: &mut BTreeSet<&'static str>, req: &HttpReq, pad: &str) {
+    used.insert("wand_http");
+    if req.json {
+        used.insert("wand_json_value");
+        used.insert("json");
+    }
+    if req.json_body.is_some() {
+        used.insert("json");
+    }
+    let headers = if req.headers.is_empty() {
+        "[]".to_owned()
+    } else {
+        format!(
+            "[{}]",
+            req.headers
+                .iter()
+                .map(|header| py_expr(header, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let headers_map = match &req.headers_map {
+        Some(expr) => py_expr(expr, false),
+        None => "None".to_owned(),
+    };
+    let query = match &req.query {
+        Some(expr) => py_expr(expr, false),
+        None => "None".to_owned(),
+    };
+    let body = match &req.body {
+        Some(expr) => py_expr(expr, false),
+        None => "None".to_owned(),
+    };
+    let json_body = match &req.json_body {
+        Some(expr) => py_expr(expr, false),
+        None => "None".to_owned(),
+    };
+    out.push_str(&format!(
+        "{pad}{} = wand_http({}, {}, {headers}, {headers_map}, {query}, {body}, {json_body}, {}, {}, {}, {}, {})\n",
+        req.into,
+        py_quote(&req.method.as_str().to_ascii_uppercase()),
+        py_expr(&req.url, false),
+        req.timeout.as_millis() as f64 / 1000.0,
+        if req.follow { "True" } else { "False" },
+        if req.json { "True" } else { "False" },
+        if req.floats_error { "True" } else { "False" },
+        if req.fail { "True" } else { "False" },
+    ));
+}
+
+fn wand_http_helper() -> String {
+    "class _WandNoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        return None\n\ndef wand_http(method, url, headers, headers_map, query, body, json_body, timeout, follow, parse_json, floats_error, fail):\n    pairs = []\n    for line in headers:\n        text = str(line)\n        if ':' not in text:\n            raise RuntimeError('header expects Name: Value, got ' + text)\n        name, value = text.split(':', 1)\n        name = name.strip()\n        if name == '':\n            raise RuntimeError('header name is empty')\n        pairs.append((name, value.strip()))\n    if headers_map is not None:\n        if not isinstance(headers_map, dict):\n            raise RuntimeError('headers expects a map')\n        for key, value in headers_map.items():\n            pairs.append((str(key), wand_text(value) if 'wand_text' in globals() else str(value)))\n    target = str(url)\n    if query is not None:\n        if not isinstance(query, dict):\n            raise RuntimeError('query expects a map')\n        encoded = urllib.parse.urlencode([(str(key), str(query[key])) for key in query])\n        target += ('&' if '?' in target else '?') + encoded\n    data = None\n    if json_body is not None:\n        data = json.dumps(json_body).encode('utf-8')\n        if not any(name.lower() == 'content-type' for name, _ in pairs):\n            pairs.append(('Content-Type', 'application/json'))\n    elif body is not None:\n        data = str(body).encode('utf-8')\n    request = urllib.request.Request(target, data=data, method=method)\n    for name, value in pairs:\n        request.add_header(name, value)\n    opener = urllib.request.build_opener() if follow else urllib.request.build_opener(_WandNoRedirect)\n    try:\n        response = opener.open(request, timeout=timeout)\n        status = response.getcode()\n        final = response.geturl()\n        raw = response.read()\n        header_items = response.headers.items()\n    except urllib.error.HTTPError as err:\n        status = err.code\n        final = err.geturl()\n        raw = err.read()\n        header_items = err.headers.items() if err.headers is not None else []\n    except Exception as err:\n        raise RuntimeError('http request failed: ' + str(err)) from err\n    body_text = raw.decode('utf-8', 'replace')\n    headers_out = {}\n    for name, value in header_items:\n        headers_out[str(name).lower()] = str(value)\n    parsed = None\n    if parse_json:\n        parsed = wand_json_loads(body_text, floats_error)\n    if fail and not (200 <= int(status) < 300):\n        raise RuntimeError('http status ' + str(status))\n    out = {'status': int(status), 'ok': 200 <= int(status) < 300, 'url': final, 'headers': headers_out, 'body': body_text}\n    if parse_json:\n        out['json'] = parsed\n    return out\n".to_owned()
 }
 
 fn window_tool(desktop: &str) -> &'static str {
@@ -156,6 +221,14 @@ fn helper(name: &str, tool: &str) -> String {
         "wand_int" => "def wand_int(value):\n    text = wand_text(value)\n    if text[:1] == '-':\n        digits = text[1:]\n    else:\n        digits = text\n    if digits == '' or not digits.isdigit():\n        raise ValueError('cannot parse integer ' + text)\n    return int(text)\n".to_owned(),
         "wand_split" => "def wand_split(text, sep):\n    if sep == '':\n        raise ValueError('split separator is empty')\n    return str(text).split(sep)\n".to_owned(),
         "wand_substr" => "def wand_substr(text, start, length):\n    chars = list(str(text))\n    count = len(chars)\n    start = int(start)\n    length = int(length)\n    if length < 0:\n        raise ValueError('substr length must not be negative')\n    begin = count + start if start < 0 else start\n    if begin < 0:\n        begin = 0\n    if begin > count:\n        begin = count\n    end = begin + length\n    if end > count:\n        end = count\n    return ''.join(chars[begin:end])\n".to_owned(),
+        "wand_regex_compile" => "def wand_regex_compile(pattern):\n    try:\n        return re.compile(str(pattern))\n    except re.error as err:\n        raise RuntimeError('regex has an invalid regex: ' + str(err)) from err\n".to_owned(),
+        "wand_regex_match" => "def wand_regex_match(text, pattern):\n    return wand_regex_compile(pattern).search(str(text)) is not None\n".to_owned(),
+        "wand_regex_find" => "def wand_regex_find(text, pattern):\n    hit = wand_regex_compile(pattern).search(str(text))\n    return None if hit is None else hit.group(0)\n".to_owned(),
+        "wand_regex_groups" => "def wand_regex_groups(text, pattern):\n    hit = wand_regex_compile(pattern).search(str(text))\n    if hit is None:\n        return None\n    out = [hit.group(0)]\n    for index in range(1, hit.re.groups + 1):\n        out.append(hit.group(index))\n    return out\n".to_owned(),
+        "wand_regex_find_all" => "def wand_regex_find_all(text, pattern):\n    return [hit.group(0) for hit in wand_regex_compile(pattern).finditer(str(text))]\n".to_owned(),
+        "wand_regex_replace" => "def wand_regex_replace(text, pattern, repl):\n    text_repl = str(repl).replace('$$', '\\x00')\n    text_repl = re.sub(r'\\$(\\d+)', r'\\\\\\1', text_repl)\n    text_repl = text_repl.replace('\\x00', '$')\n    return wand_regex_compile(pattern).sub(text_repl, str(text))\n".to_owned(),
+        "wand_clip" => "def wand_has_clip(name):\n    return subprocess.run(['sh', '-c', 'command -v \"$1\"', 'sh', name], capture_output=True).returncode == 0\n\ndef wand_clip_kind():\n    if os.environ.get('WAYLAND_DISPLAY'):\n        if wand_has_clip('wl-paste') and wand_has_clip('wl-copy'):\n            return 'wayland'\n        raise RuntimeError('clipboard needs wl-paste and wl-copy on Wayland')\n    if wand_has_clip('xclip'):\n        return 'xclip'\n    if wand_has_clip('xsel'):\n        return 'xsel'\n    raise RuntimeError('clipboard needs xclip or xsel on X11')\n\ndef wand_clip_get():\n    kind = wand_clip_kind()\n    if kind == 'wayland':\n        cmd = ['wl-paste', '--no-newline']\n    elif kind == 'xclip':\n        cmd = ['xclip', '-selection', 'clipboard', '-o']\n    else:\n        cmd = ['xsel', '--clipboard', '--output']\n    got = subprocess.run(cmd, capture_output=True)\n    if got.returncode != 0:\n        return ''\n    return got.stdout.decode('utf-8', 'replace')\n\ndef wand_clip_set(text):\n    kind = wand_clip_kind()\n    if kind == 'wayland':\n        cmd = ['wl-copy']\n    elif kind == 'xclip':\n        cmd = ['xclip', '-selection', 'clipboard']\n    else:\n        cmd = ['xsel', '--clipboard', '--input']\n    ran = subprocess.run(cmd, input=str(text).encode('utf-8'))\n    if ran.returncode != 0:\n        raise RuntimeError(cmd[0] + ' write failed')\n\ndef wand_clip_clear():\n    wand_clip_set('')\n".to_owned(),
+        "wand_http" => wand_http_helper(),
         "wand_json_value" => "def wand_json_value(value, depth=0, floats_error=False):\n    if depth > 128:\n        raise ValueError('JSON is nested too deeply')\n    if value is None or isinstance(value, bool) or isinstance(value, str):\n        return value\n    if isinstance(value, int) and not isinstance(value, bool):\n        if value < -9223372036854775808 or value > 9223372036854775807:\n            return str(value)\n        return value\n    if isinstance(value, float):\n        if floats_error:\n            raise ValueError('JSON float is not allowed')\n        return json.dumps(value)\n    if isinstance(value, list):\n        return [wand_json_value(item, depth + 1, floats_error) for item in value]\n    if isinstance(value, dict):\n        return {str(key): wand_json_value(value[key], depth + 1, floats_error) for key in value}\n    return wand_text(value)\n\ndef wand_json_loads(text, floats_error=False):\n    def parse_float(raw):\n        if floats_error:\n            raise ValueError('JSON float is not allowed')\n        return raw\n    def parse_int(raw):\n        value = int(raw)\n        if value < -9223372036854775808 or value > 9223372036854775807:\n            return raw\n        return value\n    return wand_json_value(json.loads(text, parse_float=parse_float, parse_int=parse_int), 0, floats_error)\n".to_owned(),
         "wand_read_lines" => "def wand_read_lines(path):\n    text = pathlib.Path(path).read_text(encoding='utf-8')\n    lines = [line[:-1] if line.endswith('\\r') else line for line in text.split('\\n')]\n    if text.endswith('\\n'):\n        lines = lines[:-1]\n    return lines\n".to_owned(),
         "wand_read_csv" => "def wand_read_csv(path, header=True, delimiter=','):\n    with open(path, encoding='utf-8-sig', newline='') as handle:\n        rows = [[cell.replace('\\r\\n', '\\n') for cell in row] for row in csv.reader(handle, delimiter=delimiter)]\n    if not header:\n        return rows\n    if not rows:\n        return []\n    names = rows[0]\n    out = []\n    for index, row in enumerate(rows[1:], start=2):\n        if len(row) > len(names):\n            raise ValueError('csv row ' + str(index) + ' has extra fields')\n        item = {}\n        for col, name in enumerate(names):\n            item[name] = row[col] if col < len(row) else ''\n        out.append(item)\n    return out\n".to_owned(),
@@ -245,6 +318,16 @@ fn finish_used(used: &mut BTreeSet<&'static str>) {
     if used.contains("wand_shell") || used.contains("shell_quote") {
         used.insert("os");
         used.insert("subprocess");
+    }
+    if used.contains("wand_clip") {
+        used.insert("os");
+        used.insert("subprocess");
+    }
+    if used.contains("wand_http") {
+        used.insert("wand_text");
+        if used.contains("wand_json_value") {
+            used.insert("json");
+        }
     }
 }
 
@@ -852,6 +935,25 @@ fn push_stmt(
                 py_quote(&delimiter.to_string())
             ));
         }
+        StmtKind::Http(req) => push_http_stmt(out, used, req, &pad),
+        StmtKind::ClipGet { into } => {
+            used.insert("wand_clip");
+            used.insert("os");
+            used.insert("subprocess");
+            out.push_str(&format!("{pad}{into} = wand_clip_get()\n"));
+        }
+        StmtKind::ClipSet { text } => {
+            used.insert("wand_clip");
+            used.insert("os");
+            used.insert("subprocess");
+            out.push_str(&format!("{pad}wand_clip_set({})\n", py_expr(text, false)));
+        }
+        StmtKind::ClipClear => {
+            used.insert("wand_clip");
+            used.insert("os");
+            used.insert("subprocess");
+            out.push_str(&format!("{pad}wand_clip_clear()\n"));
+        }
         StmtKind::ParseJson {
             text,
             into,
@@ -1185,6 +1287,38 @@ fn scan_stmt(stmt: &Stmt, used: &mut BTreeSet<&'static str>) {
             }
         }
         StmtKind::Append { value, .. } => scan_expr(value, used),
+        StmtKind::Http(req) => {
+            used.insert("wand_http");
+            scan_expr(&req.url, used);
+            for header in &req.headers {
+                scan_expr(header, used);
+            }
+            if let Some(headers) = &req.headers_map {
+                scan_expr(headers, used);
+            }
+            if let Some(query) = &req.query {
+                scan_expr(query, used);
+            }
+            if let Some(body) = &req.body {
+                scan_expr(body, used);
+            }
+            if let Some(json_body) = &req.json_body {
+                scan_expr(json_body, used);
+            }
+            if req.json {
+                used.insert("wand_json_value");
+            }
+            if req.json_body.is_some() {
+                used.insert("json");
+            }
+        }
+        StmtKind::ClipGet { .. } | StmtKind::ClipClear => {
+            used.insert("wand_clip");
+        }
+        StmtKind::ClipSet { text } => {
+            used.insert("wand_clip");
+            scan_expr(text, used);
+        }
         StmtKind::Assert { cond, message } => {
             scan_expr(cond, used);
             if let Some(message) = message {
@@ -1211,6 +1345,31 @@ fn scan_expr(expr: &Expr, used: &mut BTreeSet<&'static str>) {
                 }
                 "str" | "join" => {
                     used.insert("wand_text");
+                }
+                "regex_match" => {
+                    used.insert("wand_regex_match");
+                    used.insert("wand_regex_compile");
+                    used.insert("re");
+                }
+                "regex_find" => {
+                    used.insert("wand_regex_find");
+                    used.insert("wand_regex_compile");
+                    used.insert("re");
+                }
+                "regex_groups" => {
+                    used.insert("wand_regex_groups");
+                    used.insert("wand_regex_compile");
+                    used.insert("re");
+                }
+                "regex_find_all" => {
+                    used.insert("wand_regex_find_all");
+                    used.insert("wand_regex_compile");
+                    used.insert("re");
+                }
+                "regex_replace" => {
+                    used.insert("wand_regex_replace");
+                    used.insert("wand_regex_compile");
+                    used.insert("re");
                 }
                 _ => {}
             }
@@ -1458,6 +1617,11 @@ fn py_builtin(name: &str, args: &[Expr]) -> String {
         "substr" => format!("wand_substr({}, {}, {})", arg(0), arg(1), arg(2)),
         "int" => format!("wand_int({})", arg(0)),
         "str" => format!("wand_text({})", arg(0)),
+        "regex_match" => format!("wand_regex_match({}, {})", arg(0), arg(1)),
+        "regex_find" => format!("wand_regex_find({}, {})", arg(0), arg(1)),
+        "regex_groups" => format!("wand_regex_groups({}, {})", arg(0), arg(1)),
+        "regex_find_all" => format!("wand_regex_find_all({}, {})", arg(0), arg(1)),
+        "regex_replace" => format!("wand_regex_replace({}, {}, {})", arg(0), arg(1), arg(2)),
         other => format!("{other}({})", py_args(args)),
     }
 }

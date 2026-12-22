@@ -237,5 +237,17 @@ fn dry_run_ui_commands_do_not_need_the_accessibility_bus() {
     assert!(!check.status.success());
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(stderr.contains("append needs a list"), "{stderr}");
+    let bad_regex = dir.join("regex.wand");
+    std::fs::write(&bad_regex, "$ok = regex_match(\"a\", \"(\")\n").unwrap();
+    let check = wand().arg("check").arg(&bad_regex).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("invalid regex"), "{stderr}");
+    let missing_http = dir.join("http.wand");
+    std::fs::write(&missing_http, "http.get \"http://127.0.0.1/\"\n").unwrap();
+    let check = wand().arg("check").arg(&missing_http).output().unwrap();
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("into"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

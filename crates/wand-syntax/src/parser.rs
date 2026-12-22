@@ -768,8 +768,7 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
             });
         let primary = atom
             .then(
-                choice((field, index))
-                    .padded_by(ws)
+                ws.ignore_then(choice((field, index)))
                     .repeated()
                     .collect::<Vec<_>>(),
             )
@@ -1260,6 +1259,9 @@ mod tests {
         parse("win.move \"Notes\" 10 20\nwin.resize $win 800 600\nwin.maximize \"Notes\"\nwin.maximize \"Notes\" off\nwin.workspace \"Notes\" 2\n").unwrap();
         parse("screen.shot \"shot.png\"\nscreen.shot \"part.png\" region=100,100,800,600\nscreen.pixel 640 480 into $color\nscreen.find \"btn.png\" into $hit\nscreen.find \"btn.png\" region=0,0,1920,1080 threshold=0.95 timeout=5s into $hit\nscreen.find \"btn.png\" threshold=950 exact into $hit\n").unwrap();
         parse("ui.find \"Save\" role=button app=\"Kate\" into $el\nui.exists \"Save\" role=button into $ok\nui.wait \"Save\" role=button timeout=10s into $el\nui.click \"Save\" role=button app=\"Kate\"\nui.click $el\nui.click \"Save\" via=mouse\nui.type \"Search\" \"hello\" role=text app=\"Firefox\"\nui.read \"Status\" role=label into $text\nui.list app=\"Kate\" into $els\nui.find \"Save\" exact index=1 into $el\n").unwrap();
+        parse("http.get \"https://example.test\" into $resp\nhttp.post \"https://example.test\" json_body=$data header=\"Accept: application/json\" header=\"X-Trace: 1\" into $resp\nhttp.put \"https://example.test\" body=\"hi\" into $resp\nhttp.patch \"https://example.test\" into $resp\nhttp.delete \"https://example.test\" into $resp\nhttp.head \"https://example.test\" timeout=5s follow=false fail=true json floats=error into $resp\nhttp.post \"https://example.test\" json_body=$resp.json json into $posted\n").unwrap();
+        parse("clip.get into $text\nclip.set \"hello\"\nclip.clear\n").unwrap();
+        parse("$ok = regex_match(\"abc\", \"a.\")\n$hit = regex_find(\"abc\", \"b\")\n$groups = regex_groups(\"ab\", \"(a)(b)\")\n$all = regex_find_all(\"aba\", \"a\")\n$out = regex_replace(\"ab\", \"a\", \"x\")\n").unwrap();
     }
 
     #[test]
@@ -1427,6 +1429,16 @@ web.close
             ("read.json \"a.json\"\n", "into"),
             ("read.csv \"a.csv\"\n", "into"),
             ("parse.json \"{}\"\n", "into"),
+            ("http.get \"https://example.test\"\n", "into"),
+            ("clip.get\n", "into"),
+            (
+                "http.get \"https://example.test\" body=\"x\" into $resp\n",
+                "body",
+            ),
+            (
+                "http.post \"https://example.test\" body=\"a\" json_body=$v into $resp\n",
+                "body",
+            ),
             ("read.text \"a.txt\" floats=error into $text\n", "floats="),
             ("web.eval \"1\" json\n", "into"),
             ("win.exists \"Save\"\n", "into"),

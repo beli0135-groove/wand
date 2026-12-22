@@ -478,6 +478,42 @@ fn rewrite_kind(
             }
         }
         StmtKind::WinGuardOff => StmtKind::WinGuardOff,
+        StmtKind::Http(req) => StmtKind::Http(crate::HttpReq {
+            method: req.method,
+            url: rewrite_expr(&req.url, map, shadow),
+            headers: req
+                .headers
+                .iter()
+                .map(|header| rewrite_expr(header, map, shadow))
+                .collect(),
+            headers_map: rewrite_opt(&req.headers_map, map, shadow),
+            query: rewrite_opt(&req.query, map, shadow),
+            body: rewrite_opt(&req.body, map, shadow),
+            json_body: rewrite_opt(&req.json_body, map, shadow),
+            timeout: req.timeout,
+            follow: req.follow,
+            json: req.json,
+            floats_error: req.floats_error,
+            fail: req.fail,
+            into: {
+                if !map.contains_key(&req.into) {
+                    shadow.insert(req.into.clone());
+                }
+                renamed(&req.into, map, shadow)
+            },
+        }),
+        StmtKind::ClipGet { into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ClipGet {
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::ClipSet { text } => StmtKind::ClipSet {
+            text: rewrite_expr(text, map, shadow),
+        },
+        StmtKind::ClipClear => StmtKind::ClipClear,
         StmtKind::KbKey { key } => StmtKind::KbKey { key: key.clone() },
         StmtKind::KbHotkey { combo } => StmtKind::KbHotkey {
             combo: combo.clone(),

@@ -19,13 +19,15 @@ pub struct DoctorReport {
     pub capture_detail: String,
     pub screen_scale: String,
     pub a11y_bus: String,
+    pub clipboard: String,
+    pub clipboard_detail: String,
     pub hints: Vec<String>,
 }
 
 impl DoctorReport {
     pub fn text(&self) -> String {
         let mut out = format!(
-            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\nportal    {portal}\nwlroots   {wlroots}\ncapture   {capture}\n          {capture_detail}\nscale     {screen_scale}\na11y      {a11y_bus}\n",
+            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\nportal    {portal}\nwlroots   {wlroots}\ncapture   {capture}\n          {capture_detail}\nscale     {screen_scale}\na11y      {a11y_bus}\nclipboard {clipboard}\n          {clipboard_detail}\n",
             id = self.distro_id,
             family = self.family,
             session = self.session,
@@ -42,6 +44,8 @@ impl DoctorReport {
             capture_detail = self.capture_detail,
             screen_scale = self.screen_scale,
             a11y_bus = self.a11y_bus,
+            clipboard = self.clipboard,
+            clipboard_detail = self.clipboard_detail,
         );
         if !self.hints.is_empty() {
             out.push_str("\nInstall what is missing:\n");
@@ -116,6 +120,10 @@ pub fn diagnose(
                 .to_owned(),
         );
     }
+    let (clipboard, clipboard_ok, clipboard_detail) = wand_desktop::clipboard_status();
+    if !clipboard_ok {
+        hints.push(clipboard_detail.clone());
+    }
     DoctorReport {
         distro_id,
         family: family.to_owned(),
@@ -143,6 +151,8 @@ pub fn diagnose(
         capture_detail,
         screen_scale,
         a11y_bus,
+        clipboard,
+        clipboard_detail,
         hints,
     }
 }
@@ -247,6 +257,8 @@ mod tests {
         assert!(json.get("capture_detail").is_some());
         assert!(json.get("screen_scale").is_some());
         assert!(json.get("a11y_bus").is_some());
+        assert!(json.get("clipboard").is_some());
+        assert!(json.get("clipboard_detail").is_some());
         assert!(
             matches!(
                 report.a11y_bus.as_str(),

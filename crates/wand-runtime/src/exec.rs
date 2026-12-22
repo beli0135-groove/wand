@@ -9,7 +9,7 @@ use wand_browser::{
 use wand_desktop::{
     Button as DeskButton, DesktopInput, parse_chord, parse_key, sample_curve, sample_line,
 };
-use wand_ir::{CodeExpr, Expr, Function, GuardMode, Op, OpKind, Program};
+use wand_ir::{CodeExpr, Expr, Function, GuardMode, HttpReq, Op, OpKind, Program};
 use wand_screen::{ScreenCapture, find_template, pixel_color};
 use wand_syntax::Button;
 use wand_window::{WindowControl, WindowInfo, WindowTarget};
@@ -1341,6 +1341,34 @@ fn run_ops<'a>(
                     trace.push("win.guard off".to_owned());
                     *guard = None;
                 }
+                OpKind::Http(req) => {
+                    run_http(req, vars, env, source, &op.span, dry_run, trace, in_fn)?;
+                }
+                OpKind::ClipGet { into } => {
+                    trace.push(format!("clip.get into ${into}"));
+                    let text = if dry_run {
+                        String::new()
+                    } else {
+                        wand_desktop::clipboard_get()
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(into, Value::Str(text), in_fn);
+                }
+                OpKind::ClipSet { text } => {
+                    let text = eval(text, vars, env, &op.span, source)?.as_text();
+                    trace.push("clip.set".to_owned());
+                    if !dry_run {
+                        wand_desktop::clipboard_set(&text)
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::ClipClear => {
+                    trace.push("clip.clear".to_owned());
+                    if !dry_run {
+                        wand_desktop::clipboard_clear()
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
                 OpKind::ReadText { path, into } => {
                     let path = eval(path, vars, env, &op.span, source)?.as_text();
                     trace.push(format!("read.text {path} into ${into}"));
@@ -2670,6 +2698,84 @@ fn run_shell(
         .wait()
         .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
     Ok((captured, exit_status_code(status)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_http(
+    req: &HttpReq,
+    vars: &mut Slots,
+    env: &Env,
+    source: &str,
+    span: &wand_syntax::Span,
+    dry_run: bool,
+    trace: &mut Vec<String>,
+    in_fn: bool,
+) -> Result<(), RuntimeError> {
+    let url = eval(&req.url, vars, env, span, source)?.as_text();
+    let mut headers = Vec::new();
+    for header in &req.headers {
+        let line = eval(header, vars, env, span, source)?.as_text();
+        headers.push(
+            crate::http::parse_header_line(&line)
+                .map_err(|err| RuntimeError::new(span.clone(), err))?,
+        );
+    }
+    if let Some(map_expr) = &req.headers_map {
+        match eval(map_expr, vars, env, span, source)? {
+            Value::Map(map) => {
+                for (key, value) in map {
+                    headers.push((key, value.as_text()));
+                }
+            }
+            _ => {
+                return Err(RuntimeError::new(span.clone(), "headers expects a map"));
+            }
+        }
+    }
+    let mut query = Vec::new();
+    if let Some(query_expr) = &req.query {
+        match eval(query_expr, vars, env, span, source)? {
+            Value::Map(map) => {
+                for (key, value) in map {
+                    query.push((key, value.as_text()));
+                }
+            }
+            _ => {
+                return Err(RuntimeError::new(span.clone(), "query expects a map"));
+            }
+        }
+    }
+    let body = match &req.body {
+        Some(expr) => Some(eval(expr, vars, env, span, source)?.as_text()),
+        None => None,
+    };
+    let json_body = match &req.json_body {
+        Some(expr) => Some(eval(expr, vars, env, span, source)?),
+        None => None,
+    };
+    if dry_run {
+        let mut shown = format!("http.{} {url}", req.method.as_str());
+        for (name, value) in &headers {
+            shown.push_str(&format!(" {name}: {value}"));
+        }
+        shown.push_str(&format!(" into ${}", req.into));
+        trace.push(crate::http::mask_text(&shown, env, &headers));
+        vars.assign(&req.into, crate::http::dry_response(&url, req.json), in_fn);
+        return Ok(());
+    }
+    let outcome = crate::http::request(
+        req,
+        &url,
+        &headers,
+        &query,
+        body.as_deref(),
+        json_body.as_ref(),
+        env,
+    )
+    .map_err(|err| RuntimeError::new(span.clone(), err))?;
+    trace.push(outcome.trace);
+    vars.assign(&req.into, outcome.value, in_fn);
+    Ok(())
 }
 
 fn exit_status_code(status: std::process::ExitStatus) -> i32 {
@@ -4792,5 +4898,158 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_http(body: &'static str, status: u16) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf);
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}/item"), handle)
+    }
+
+    #[test]
+    fn regex_builtins_cover_match_groups_and_replace() {
+        let (outcome, _, _) = run(
+            "print regex_match(\"abc\", \"b.\")\nprint regex_find(\"abc\", \"b.\")\nprint regex_find(\"abc\", \"z\")\nprint regex_groups(\"ab\", \"(a)(b)\")\nprint regex_groups(\"a\", \"(a)(b)?\")\nprint regex_find_all(\"aba\", \"a\")\nprint regex_replace(\"a1b2\", \"[0-9]\", \"x\")\nprint regex_replace(\"ab\", \"(a)(b)\", \"$2$1\")\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec![
+                "true".to_owned(),
+                "bc".to_owned(),
+                "null".to_owned(),
+                "[ab, a, b]".to_owned(),
+                "[a, a, null]".to_owned(),
+                "[a, a]".to_owned(),
+                "axbx".to_owned(),
+                "ba".to_owned(),
+            ]
+        );
+        let err = run(
+            "$pat = \"(\"\n$x = regex_match(\"a\", $pat)\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("invalid regex"), "{}", err.message);
+        let (caught, _, _) = run(
+            "$pat = \"(\"\ntry\n  print regex_find(\"a\", $pat)\nelse\n  print $error.line\nend\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(caught.logs, vec!["3".to_owned()]);
+        let checked =
+            wand_ir::lower(&wand_syntax::parse("$x = regex_match([1], \"a\")\n").unwrap());
+        assert!(checked.unwrap_err().message.contains("needs a string"));
+    }
+
+    #[test]
+    fn http_get_reads_a_local_server_and_masks_secrets() {
+        let (url, handle) = serve_http("{\"n\":1,\"f\":1.5}", 200);
+        let source = format!(
+            "http.get \"{url}\" header=\"Authorization: Bearer tokensecret\" json into $resp\nprint $resp.status\nprint $resp.ok\nprint $resp.json.n\nprint $resp.json.f\n"
+        );
+        let (outcome, _, _) = run(&source, Env::new(), false).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec![
+                "200".to_owned(),
+                "true".to_owned(),
+                "1".to_owned(),
+                "1.5".to_owned(),
+            ]
+        );
+
+        let (url, handle) = serve_http("nope", 404);
+        let source = format!("http.get \"{url}\" into $resp\nprint $resp.status\nprint $resp.ok\n");
+        let (outcome, _, _) = run(&source, Env::new(), false).unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome.logs, vec!["404".to_owned(), "false".to_owned()]);
+
+        let (url, handle) = serve_http("nope", 404);
+        let source = format!(
+            "try\n  http.get \"{url}\" fail=true into $resp\nelse\n  print $error.message\nend\n"
+        );
+        let (outcome, _, _) = run(&source, Env::new(), false).unwrap();
+        handle.join().unwrap();
+        assert!(
+            outcome.logs[0].contains("http status 404"),
+            "{:?}",
+            outcome.logs
+        );
+
+        let mut env = Env::new();
+        env.insert("TOKEN".to_owned(), "tokensecret".to_owned());
+        let (dry, _, _) = run(
+            "http.get \"http://127.0.0.1:9/\" header=\"Authorization: Bearer {{$env.TOKEN}}\" into $resp\n",
+            env,
+            true,
+        )
+        .unwrap();
+        let trace = dry.trace.join("\n");
+        assert!(trace.contains("***"), "{trace}");
+        assert!(!trace.contains("tokensecret"), "{trace}");
+
+        let err = run(
+            "http.get \"http://127.0.0.1:1/\" timeout=1s into $resp\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("http request failed"),
+            "{}",
+            err.message
+        );
+        let err = run(
+            "http.get \"http://127.0.0.1:9/\" header=\"nocolon\" into $resp\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("header expects"), "{}", err.message);
+        let checked = wand_ir::lower(
+            &wand_syntax::parse(
+                "$h = \"no\"\nhttp.get \"http://127.0.0.1:9/\" headers=$h into $resp\n",
+            )
+            .unwrap(),
+        );
+        assert!(
+            checked
+                .unwrap_err()
+                .message
+                .contains("headers expects a map")
+        );
+    }
+
+    #[test]
+    fn clip_dry_run_does_not_touch_the_clipboard() {
+        let (outcome, _, _) = run(
+            "clip.set \"secret-clip\"\nclip.get into $text\nprint $text\nclip.clear\n",
+            Env::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["".to_owned()]);
+        assert!(outcome.trace.iter().any(|line| line.contains("clip.set")));
+        assert!(outcome.trace.iter().any(|line| line.contains("clip.get")));
+        assert!(outcome.trace.iter().any(|line| line.contains("clip.clear")));
     }
 }

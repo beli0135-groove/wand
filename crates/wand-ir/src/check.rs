@@ -8,9 +8,9 @@ use wand_syntax::{
 use crate::Span;
 use crate::error::CheckError;
 use crate::op::{
-    CodeExpr, Expr, Function, KbType, MouseButton, MouseClick, MouseDrag, MouseMove, MouseScroll,
-    Op, OpKind, Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen,
-    WebPress, WebRead, WebScreenshot, WebSelect, WebTab, WebType, WebWait, WinGuard,
+    CodeExpr, Expr, Function, HttpReq, KbType, MouseButton, MouseClick, MouseDrag, MouseMove,
+    MouseScroll, Op, OpKind, Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove,
+    WebOpen, WebPress, WebRead, WebScreenshot, WebSelect, WebTab, WebType, WebWait, WinGuard,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -963,6 +963,53 @@ fn lower_stmt(
                 else_body: else_ops,
             }
         }
+        StmtKind::Http(req) => {
+            env.insert(req.into.clone(), Ty::Map);
+            if let Some(headers) = &req.headers_map {
+                let ty = expr_ty(headers, env, sigs)?;
+                if !matches!(ty, Ty::Map | Ty::Any) {
+                    return Err(CheckError::new(headers.span(), "headers expects a map"));
+                }
+            }
+            if let Some(query) = &req.query {
+                let ty = expr_ty(query, env, sigs)?;
+                if !matches!(ty, Ty::Map | Ty::Any) {
+                    return Err(CheckError::new(query.span(), "query expects a map"));
+                }
+            }
+            if let Some(json_body) = &req.json_body {
+                let _ = expr_ty(json_body, env, sigs)?;
+            }
+            OpKind::Http(HttpReq {
+                method: req.method,
+                url: text_expr(&req.url, env, sigs)?,
+                headers: {
+                    let mut headers = Vec::new();
+                    for header in &req.headers {
+                        headers.push(text_expr(header, env, sigs)?);
+                    }
+                    headers
+                },
+                headers_map: optional_lower(req.headers_map.as_ref())?,
+                query: optional_lower(req.query.as_ref())?,
+                body: optional_text(req.body.as_ref(), env, sigs)?,
+                json_body: optional_lower(req.json_body.as_ref())?,
+                timeout: req.timeout,
+                follow: req.follow,
+                json: req.json,
+                floats_error: req.floats_error,
+                fail: req.fail,
+                into: req.into.clone(),
+            })
+        }
+        StmtKind::ClipGet { into } => {
+            env.insert(into.clone(), Ty::Str);
+            OpKind::ClipGet { into: into.clone() }
+        }
+        StmtKind::ClipSet { text } => OpKind::ClipSet {
+            text: text_expr(text, env, sigs)?,
+        },
+        StmtKind::ClipClear => OpKind::ClipClear,
     })
 }
 
@@ -1096,6 +1143,10 @@ fn optional_number(
     sigs: &Sigs,
 ) -> Result<Option<Expr>, CheckError> {
     expr.map(|expr| number_expr(expr, env, sigs)).transpose()
+}
+
+fn optional_lower(expr: Option<&AstExpr>) -> Result<Option<Expr>, CheckError> {
+    expr.map(lower_expr).transpose()
 }
 
 fn text_expr(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Expr, CheckError> {
@@ -1498,8 +1549,9 @@ fn builtin_ty(
         "len" | "keys" | "trim" | "trim_start" | "trim_end" | "lower" | "upper" | "int" | "str" => {
             1
         }
-        "has" | "split" | "join" | "contains" | "starts_with" | "ends_with" => 2,
-        "replace" | "substr" => 3,
+        "has" | "split" | "join" | "contains" | "starts_with" | "ends_with" | "regex_match"
+        | "regex_find" | "regex_groups" | "regex_find_all" => 2,
+        "replace" | "substr" | "regex_replace" => 3,
         _ => {
             return Err(CheckError::new(span, format!("unknown function {name}")));
         }
@@ -1509,6 +1561,16 @@ fn builtin_ty(
             span,
             format!("{name} expects {arity} arguments"),
         ));
+    }
+    if name.starts_with("regex_") {
+        for (index, ty) in types.iter().enumerate() {
+            if !matches!(ty, Ty::Str | Ty::Int | Ty::Bool | Ty::Null | Ty::Any) {
+                return Err(CheckError::new(
+                    span.clone(),
+                    format!("{name} argument {} needs a string", index + 1),
+                ));
+            }
+        }
     }
     let known_ty = |index: usize| types.get(index).copied().unwrap_or(Ty::Any);
     match name {
@@ -1536,10 +1598,51 @@ fn builtin_ty(
             }
         }
         "contains" | "starts_with" | "ends_with" => Ok(Ty::Bool),
+        "regex_match" => {
+            check_regex_literal(name, args, span)?;
+            Ok(Ty::Bool)
+        }
         "int" => Ok(Ty::Int),
         "str" => Ok(Ty::Str),
+        "regex_replace" => {
+            check_regex_literal(name, args, span)?;
+            Ok(Ty::Str)
+        }
+        "regex_find" | "regex_groups" => {
+            check_regex_literal(name, args, span)?;
+            Ok(Ty::Any)
+        }
+        "regex_find_all" => {
+            check_regex_literal(name, args, span)?;
+            Ok(Ty::List)
+        }
         _ => Ok(Ty::Any),
     }
+}
+
+fn check_regex_literal(name: &str, args: &[AstExpr], span: Span) -> Result<(), CheckError> {
+    let Some(AstExpr::String {
+        parts,
+        span: pat_span,
+    }) = args.get(1)
+    else {
+        return Ok(());
+    };
+    let mut pattern = String::new();
+    for part in parts {
+        match part {
+            AstPart::Lit(lit) => pattern.push_str(lit),
+            _ => return Ok(()),
+        }
+    }
+    regex::Regex::new(&pattern).map_err(|err| {
+        CheckError::new(
+            pat_span.clone(),
+            format!("{name} has an invalid regex: {err}"),
+        )
+    })?;
+    let _ = (name, span);
+    Ok(())
 }
 
 fn known(name: &str, span: Span, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> {
@@ -1681,6 +1784,16 @@ mod tests {
         assert!(err.message.contains("for needs a list"));
         let err = program("$n = 1\nfor $key, $value in $n\nend\n").unwrap_err();
         assert!(err.message.contains("for needs a list or a map"));
+        program("$ok = regex_match(\"abc\", \"a.\")\n").unwrap();
+        let err = program("$ok = regex_match(\"abc\", \"(\")\n").unwrap_err();
+        assert!(err.message.contains("invalid regex"));
+        let err = program("$ok = regex_match(\"abc\")\n").unwrap_err();
+        assert!(err.message.contains("expects 2"));
+        program("http.get \"https://example.test\" into $resp\nprint $resp.status\n").unwrap();
+        program("clip.get into $text\nclip.set $text\nclip.clear\n").unwrap();
+        let err = program("$h = \"no\"\nhttp.get \"https://example.test\" headers=$h into $resp\n")
+            .unwrap_err();
+        assert!(err.message.contains("headers expects a map"));
         let err = program("read.text \"a.txt\" into $text\nprint $missing\n").unwrap_err();
         assert!(err.message.contains("unknown variable"));
     }

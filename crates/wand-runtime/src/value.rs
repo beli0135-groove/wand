@@ -428,6 +428,9 @@ pub fn apply_builtin(name: &str, args: &[Value], span: &Span) -> Result<Value, R
                 "str expects more arguments",
             )),
         },
+        "regex_match" | "regex_find" | "regex_groups" | "regex_find_all" | "regex_replace" => {
+            apply_regex(name, args, span)
+        }
         _ => Err(RuntimeError::new(
             span.clone(),
             format!("unknown function {name}"),
@@ -500,6 +503,71 @@ pub fn combine(op: BinOp, left: Value, right: Value, span: &Span) -> Result<Valu
             Ok(Value::Bool(flag))
         }
         BinOp::And | BinOp::Or => unreachable!(),
+    }
+}
+
+fn apply_regex(name: &str, args: &[Value], span: &Span) -> Result<Value, RuntimeError> {
+    let text = regex_arg(name, args, 0, span)?;
+    let pattern = regex_arg(name, args, 1, span)?;
+    let compiled = regex::Regex::new(&pattern).map_err(|err| {
+        RuntimeError::new(span.clone(), format!("{name} has an invalid regex: {err}"))
+    })?;
+    match name {
+        "regex_match" => Ok(Value::Bool(compiled.is_match(&text))),
+        "regex_find" => Ok(match compiled.find(&text) {
+            Some(found) => Value::Str(found.as_str().to_owned()),
+            None => Value::Null,
+        }),
+        "regex_groups" => Ok(match compiled.captures(&text) {
+            None => Value::Null,
+            Some(caps) => {
+                let mut items = Vec::with_capacity(caps.len());
+                for index in 0..caps.len() {
+                    items.push(match caps.get(index) {
+                        Some(found) => Value::Str(found.as_str().to_owned()),
+                        None => Value::Null,
+                    });
+                }
+                Value::List(items)
+            }
+        }),
+        "regex_find_all" => Ok(Value::List(
+            compiled
+                .find_iter(&text)
+                .map(|found| Value::Str(found.as_str().to_owned()))
+                .collect(),
+        )),
+        "regex_replace" => {
+            let replacement = regex_arg(name, args, 2, span)?;
+            Ok(Value::Str(
+                compiled
+                    .replace_all(&text, replacement.as_str())
+                    .into_owned(),
+            ))
+        }
+        _ => Err(RuntimeError::new(
+            span.clone(),
+            format!("unknown function {name}"),
+        )),
+    }
+}
+
+fn regex_arg(
+    name: &str,
+    args: &[Value],
+    index: usize,
+    span: &Span,
+) -> Result<String, RuntimeError> {
+    match args.get(index) {
+        Some(Value::List(_) | Value::Map(_)) => Err(RuntimeError::new(
+            span.clone(),
+            format!("{name} needs a string"),
+        )),
+        Some(value) => Ok(value.as_text()),
+        None => Err(RuntimeError::new(
+            span.clone(),
+            format!("{name} expects more arguments"),
+        )),
     }
 }
 

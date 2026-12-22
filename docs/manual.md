@@ -2,7 +2,7 @@
 
 Wand is a scripting language for Linux desktop and browser automation. A script is a text file of commands. `wand` checks it, runs it, or rewrites it into a canonical layout.
 
-A script can branch, repeat, do integer arithmetic, read the environment, read and write files, catch a failed command with `try`, drive Chromium, move the pointer, type on the keyboard, find or place windows, match pixels on the screen, and select native controls through `ui.*`. Logs go to standard error. The process exit code is the script's `exit` code, or `0` when the script finishes without one.
+A script can branch, repeat, do integer arithmetic, read the environment, read and write files, send HTTP requests, use the clipboard, match regular expressions, catch a failed command with `try`, drive Chromium, move the pointer, type on the keyboard, find or place windows, match pixels on the screen, and select native controls through `ui.*`. Logs go to standard error. The process exit code is the script's `exit` code, or `0` when the script finishes without one.
 
 ```sh
 wand check hello.wand
@@ -85,6 +85,17 @@ wand doctor
     - [kb.type](#kb-type)
     - [kb.key](#kb-key)
     - [kb.hotkey](#kb-hotkey)
+  - [Clipboard](#clipboard)
+    - [clip.get](#clip-get)
+    - [clip.set](#clip-set)
+    - [clip.clear](#clip-clear)
+  - [HTTP](#http)
+    - [http.get](#http-get)
+    - [http.post](#http-post)
+    - [http.put](#http-put)
+    - [http.patch](#http-patch)
+    - [http.delete](#http-delete)
+    - [http.head](#http-head)
   - [Screen](#screen)
     - [screen.shot](#screen-shot)
     - [screen.pixel](#screen-pixel)
@@ -211,8 +222,9 @@ Use the path you actually used. `cargo clean` in the clone removes build output.
 | `xdg-desktop-portal` and the desktop backend | `screen.*` on Wayland. | `xdg-desktop-portal` plus `xdg-desktop-portal-kde`, `-gnome`, `-wlr`, or `-hyprland`. |
 | `grim` | `screen.*` only when `--capture grim` is set. | `grim` on wlroots compositors. |
 | AT-SPI bus | `ui.*`. | Comes with the desktop. `at-spi2-core` on most distributions. |
+| `wl-clipboard` or `xclip`/`xsel` | `clip.*`, and `kb.type` when a character is pasted. | `wl-clipboard` on Wayland. `xclip` or `xsel` on X11. |
 
-`wand doctor` prints the distro family, the session, the input backend, `/dev/uinput`, XTEST, the browser path, the capture backend, the output scale, and the accessibility bus. `wand doctor --json` prints the same report as JSON. Fields are `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, `portal`, `wlroots`, `capture`, `capture_detail`, `screen_scale`, `a11y_bus`, and `hints`.
+`wand doctor` prints the distro family, the session, the input backend, `/dev/uinput`, XTEST, the browser path, the capture backend, the output scale, the accessibility bus, and clipboard readiness. `wand doctor --json` prints the same report as JSON. Fields are `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, `portal`, `wlroots`, `capture`, `capture_detail`, `screen_scale`, `a11y_bus`, `clipboard`, `clipboard_detail`, and `hints`.
 
 Chromium is found on `PATH` under one of these names, in this order: `chromium`, `chromium-browser`, `google-chrome-stable`, `google-chrome`.
 
@@ -422,8 +434,13 @@ These calls work anywhere an expression is allowed, including assignment, `if`, 
 | `substr($s, $start, $len)` | string. Clamped to the bounds. A negative start counts from the end. |
 | `int($s)` | int. Strict integer parse. |
 | `str($v)` | string form of any value |
+| `regex_match($text, $pattern)` | bool. True when `$pattern` matches anywhere in `$text`. Anchor with `^...$` for a full-string match. |
+| `regex_find($text, $pattern)` | first full match, or `null` |
+| `regex_groups($text, $pattern)` | list `[full, g1, g2, ...]` or `null`. An unmatched optional group is `null`. |
+| `regex_find_all($text, $pattern)` | list of every non-overlapping full match |
+| `regex_replace($text, $pattern, $replacement)` | string. Replaces every match. `$1`, `$2` insert capture groups. |
 
-A wrong type fails at check time when the type is known, and at runtime otherwise. `len(3)` is `len needs a list, map or string`.
+A wrong type fails at check time when the type is known, and at runtime otherwise. `len(3)` is `len needs a list, map or string`. An invalid regular expression is a catchable runtime error. When the pattern is a string literal, `wand check` rejects it before the script runs.
 
 `$name[INDEX]` reads one element of a list. `INDEX` is an integer expression, so `$items[0]`, `$items[$i]`, `$items[1 + 2]`, and `$grid[1][0]` all work. The element has no fixed type. `$wins[0].title` reads a field of that element. A negative index or an index past the last element is `list index is out of range`. Indexing anything other than a list is `index needs a list`. A non-integer index is `list index needs an integer`, or `non-integer value used where a number is required` when the value is only known at runtime. `$param[N]` is still a script argument. A variable named `$param` cannot be indexed.
 
@@ -944,6 +961,140 @@ Run the lines between `@shell` and `@endshell` as one script in the login shell 
 `@endshell into $out` captures stdout. One trailing newline is removed. stderr still goes to the terminal. `$out` is UTF-8, with invalid bytes replaced. `@endshell status=$code` stores the exit code and continues. A process killed by a signal stores `128` plus the signal. Without `status=`, a non-zero exit still fails. `status=` may be used without `into`. `--dry-run` does not start the shell, stores `""` in `into` and `0` in `status=`, and traces `shell into $out`.
 
 `wand fmt` indents the body one level deeper than `@shell`, the same way it indents `if` and `repeat`.
+
+<a id="clipboard"></a>
+## Clipboard
+
+`clip.*` reads and writes the desktop clipboard as UTF-8 text. On Wayland the tools are `wl-paste` and `wl-copy`. On X11 the tools are `xclip`, or `xsel` when `xclip` is missing. `kb.type` still pastes through the same Wayland and X11 tools it already used. `wand doctor` reports whether a clipboard backend is ready.
+
+`--dry-run` traces `clip.*` and does not touch the clipboard. `clip.get` stores `""`.
+
+<a id="clip-get"></a>
+### clip.get
+
+```
+clip.get into $text
+```
+
+Store the current clipboard text. An empty clipboard stores `""`. A missing backend fails with a message that names `wl-paste` and `wl-copy`, or `xclip` and `xsel`.
+
+<a id="clip-set"></a>
+### clip.set
+
+```
+clip.set TEXT
+```
+
+Replace the clipboard with `TEXT`.
+
+<a id="clip-clear"></a>
+### clip.clear
+
+```
+clip.clear
+```
+
+Clear the clipboard.
+
+<a id="http"></a>
+## HTTP
+
+`http.get`, `http.post`, `http.put`, `http.patch`, `http.delete`, and `http.head` send one request and store a response map in `into`.
+
+```
+http.get URL into $resp
+http.post URL body=TEXT into $resp
+http.post URL json_body=$value into $resp
+http.put URL body=TEXT into $resp
+http.patch URL json_body=$value into $resp
+http.delete URL into $resp
+http.head URL into $resp
+```
+
+Options, all methods:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `header="Name: Value"` | none | One header. Repeat the option for more headers. |
+| `headers=$map` | none | Extra headers from a map. |
+| `query=$map` | none | Query string fields appended to the URL. |
+| `timeout=30s` | `30s` | Whole-request timeout. |
+| `follow=true` | `true` | Follow redirects. `follow=false` keeps the first response. |
+| `json` | off | Parse `$resp.body` into `$resp.json`. |
+| `floats=string` or `floats=error` | `string` | Same float policy as `parse.json`. Valid only with `json`. |
+| `fail=false` | `false` | When `true`, a status outside 200–299 is a catchable runtime error. |
+
+`body=` and `json_body=` are valid on `post`, `put`, `patch`, and `delete`. They cannot be used together. `json_body=` serializes a Wand value as JSON and sets `Content-Type: application/json` unless a header already sets that name.
+
+`$resp` fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `status` | int | HTTP status, such as `200` |
+| `ok` | bool | `true` when `200 <= status < 300` |
+| `url` | string | Final URL after redirects |
+| `headers` | map | Response headers with lowercase names |
+| `body` | string | Raw response body |
+| `json` | any | Present only when `json` is set |
+
+A transport, DNS, or timeout failure is a catchable runtime error. A non-2xx status is stored in the map unless `fail=true`. `--dry-run` does not send the request, stores a placeholder map, and masks `Authorization`, `Cookie`, `X-API-Key`, and `$env` values in the trace. Error text uses the same masking.
+
+`wand emit` writes `urllib.request` for `http.*`, `re` for the regex builtins, and `wl-paste` / `wl-copy` or `xclip` / `xsel` for `clip.*`.
+
+<a id="http-get"></a>
+### http.get
+
+```
+http.get URL into $resp
+```
+
+GET `URL`. See [HTTP](#http) for the shared options and the response map.
+
+<a id="http-post"></a>
+### http.post
+
+```
+http.post URL body=TEXT into $resp
+http.post URL json_body=$value into $resp
+```
+
+POST `URL`. See [HTTP](#http).
+
+<a id="http-put"></a>
+### http.put
+
+```
+http.put URL body=TEXT into $resp
+```
+
+PUT `URL`. See [HTTP](#http).
+
+<a id="http-patch"></a>
+### http.patch
+
+```
+http.patch URL json_body=$value into $resp
+```
+
+PATCH `URL`. See [HTTP](#http).
+
+<a id="http-delete"></a>
+### http.delete
+
+```
+http.delete URL into $resp
+```
+
+DELETE `URL`. A body is allowed. See [HTTP](#http).
+
+<a id="http-head"></a>
+### http.head
+
+```
+http.head URL into $resp
+```
+
+HEAD `URL`. The body is empty. See [HTTP](#http).
 
 <a id="kb-type"></a>
 ### kb.type

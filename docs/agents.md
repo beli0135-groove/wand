@@ -2,7 +2,7 @@
 
 Audience: coding agents. Humans should use `docs/manual.md`. This file is the dense contract for writing `.wand` scripts and for changing the Wand compiler/runtime.
 
-Version in this tree: `1.1.0`. License: GPL-3.0-or-later. Edition 2024. Workspace `rust-version` 1.99.
+Version in this tree: `1.2.0`. License: GPL-3.0-or-later. Edition 2024. Workspace `rust-version` 1.99.
 
 ## What Wand is
 
@@ -18,6 +18,7 @@ It can:
 - find/place windows (`win.*`)
 - capture and match the screen (`screen.*`)
 - walk AT-SPI (`ui.*`)
+- send HTTP (`http.*`), read and write the clipboard (`clip.*`), and match regular expressions
 
 It cannot: run on non-Linux, drive Firefox, use floats as a value type, or treat `$` inside quotes as interpolation.
 
@@ -63,7 +64,7 @@ Exit code: script `exit N`, else `0`. A failed command exits non-zero and prints
 
 `log` writes to stderr. `print` / `printf` write to stdout. `--dry-run` prints the action trace on stdout.
 
-Doctor JSON fields: `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, `portal`, `wlroots`, `capture`, `capture_detail`, `screen_scale`, `a11y_bus`, `hints`. `a11y_bus` is `enabled`, `disabled`, or `unavailable`.
+Doctor JSON fields: `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, `portal`, `wlroots`, `capture`, `capture_detail`, `screen_scale`, `a11y_bus`, `clipboard`, `clipboard_detail`, `hints`. `a11y_bus` is `enabled`, `disabled`, or `unavailable`. `clipboard` is `wayland`, `x11`, or `missing`.
 
 ## Language invariants
 
@@ -98,7 +99,9 @@ JSON mapping (`read.json`, `parse.json`, `web.eval ... json`):
 - array -> list, object -> map
 - depth > 128: `JSON is nested too deeply`
 
-Builtins (reserved; cannot be `fn` names): `len`, `keys`, `has`, `trim`, `trim_start`, `trim_end`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `lower`, `upper`, `substr`, `int`, `str`, `now`.
+Builtins (reserved; cannot be `fn` names): `len`, `keys`, `has`, `trim`, `trim_start`, `trim_end`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `lower`, `upper`, `substr`, `int`, `str`, `now`, `regex_match`, `regex_find`, `regex_groups`, `regex_find_all`, `regex_replace`.
+
+Regex uses a linear-time engine. `regex_match` is true when the pattern matches anywhere. `regex_find` returns the first full match or `null`. `regex_groups` returns `[full, g1, ...]` or `null`; an unmatched optional group is `null`. `regex_find_all` returns every non-overlapping full match. `regex_replace` replaces every match; `$1` and `$2` insert captures. An invalid pattern is catchable. A literal pattern is checked by `wand check`.
 
 `now()` is UTC `YYYY-MM-DDTHH:MM:SSZ`.
 
@@ -184,6 +187,9 @@ A file of only `fn` definitions defines them and exits. Bodies run only when cal
 | `ui.exists` | `true` |
 | `ui.read` | the selector |
 | `ui.list` | empty list |
+| `http.*` | placeholder map, secrets masked in the trace |
+| `clip.get` | `""` |
+| `clip.set` / `clip.clear` | traced only |
 
 Use `--dry-run` before any script that would click, type, or open Chromium on a live session.
 
@@ -217,7 +223,18 @@ Unknown command, option, or flag is an error. Flags are bare words. Options are 
 | `save.csv PATH ROW` / `header=HEADER append` | ROW is a list |
 | `save.json PATH VALUE` / `append` | one JSON value per line, not an array |
 
-Missing file: `cannot read PATH: ...`. `floats=` is valid only on `read.json` and `parse.json`.
+Missing file: `cannot read PATH: ...`. `floats=` is valid only on `read.json`, `parse.json`, and `http.*` with the `json` flag.
+
+### HTTP and clipboard
+
+| Syntax | Notes |
+| --- | --- |
+| `http.get URL into $resp` | Also `post`, `put`, `patch`, `delete`, `head`. Options: `header="K: V"` (repeatable), `headers=$map`, `query=$map`, `timeout=30s`, `follow=true`, `json`, `floats=string\|error`, `fail=false`. `body=` / `json_body=` on post/put/patch/delete. |
+| `$resp` | map: `status` int, `ok` bool, `url` final URL, `headers` lowercase map, `body` string, `json` when requested |
+| `clip.get into $text` | UTF-8 clipboard text, `""` when empty |
+| `clip.set TEXT` / `clip.clear` | Wayland `wl-paste`/`wl-copy`; X11 `xclip` then `xsel` |
+
+Default `fail=false`: non-2xx still returns the map. Transport errors fail and `try` can catch them. `fail=true` makes non-2xx catchable. `json_body=` sets `Content-Type: application/json` unless overridden. Mask `Authorization`, `Cookie`, `X-API-Key`, and `$env` values in `--dry-run` and HTTP errors.
 
 ### Shell
 
@@ -462,6 +479,6 @@ Tests to keep ignored unless the matching env is set:
 
 Do not point XTEST or EWMH tests at `DISPLAY=:0`. Do not open a portal session from ordinary `cargo test`. `install.sh` asks before each `sudo`; tests stub sudo through `WAND_SUDO`.
 
-Emit must write real Python for every command, including v1.1 commands and `win.find`, `win.wait`, `web.wait_for`, `web.read`, and `assert`, so `try`/`else` can be reproduced. No `pass` stubs. Helpers import only the modules the script uses. Wayland `screen.*` helpers call the Screenshot portal through `gdbus`, then fall back to `grim` or `spectacle`. KDE window helpers use `kdotool`. `read.json` / `parse.json` honour `floats=error` and keep the original JSON number text. `$error.line` is the failing statement.
+Emit must write real Python for every command, including v1.1 commands, `http.*`, `clip.*`, regex builtins, `win.find`, `win.wait`, `web.wait_for`, `web.read`, and `assert`, so `try`/`else` can be reproduced. No `pass` stubs. Helpers import only the modules the script uses. `http.*` uses `urllib.request`. Regex uses `re`. Clipboard helpers call `wl-paste`/`wl-copy` on Wayland and `xclip`/`xsel` on X11. Wayland `screen.*` helpers call the Screenshot portal through `gdbus`, then fall back to `grim` or `spectacle`. KDE window helpers use `kdotool`. `read.json` / `parse.json` honour `floats=error` and keep the original JSON number text. `$error.line` is the failing statement.
 
 Human docs stay in `docs/manual.md`. Keep this file aligned with the implementation, not with planned work.
