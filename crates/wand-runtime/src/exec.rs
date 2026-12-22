@@ -2,16 +2,21 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-use wand_browser::{Browser, Button as WebButton, ElementState, LoadWait, OpenOptions, SelectBy};
+use wand_a11y::{A11yControl, A11yElement, A11yQuery, ClickResult, ClickVia};
+use wand_browser::{
+    Browser, Button as WebButton, ElementState, LoadWait, OpenOptions, SelectBy, TabInfo,
+};
 use wand_desktop::{
     Button as DeskButton, DesktopInput, parse_chord, parse_key, sample_curve, sample_line,
 };
 use wand_ir::{CodeExpr, Expr, Function, GuardMode, Op, OpKind, Program};
+use wand_screen::{ScreenCapture, find_template, pixel_color};
 use wand_syntax::Button;
 use wand_window::{WindowControl, WindowInfo, WindowTarget};
 
 use crate::error::RuntimeError;
-use crate::value::{SecretDisplay, Slots, Value, argument_value, eval};
+use crate::read;
+use crate::value::{SecretDisplay, Slots, Value, apply_builtin, argument_value, eval};
 
 pub type Env = HashMap<String, String>;
 
@@ -68,8 +73,11 @@ pub async fn execute(
     desktop: &mut impl DesktopInput,
     browser: &mut impl Browser,
     windows: &mut impl WindowControl,
+    screen: &mut impl ScreenCapture,
+    a11y: &mut impl A11yControl,
     args: &[String],
     input: &mut dyn BufRead,
+    file: &str,
 ) -> Result<Outcome, RuntimeError> {
     let mut vars = Slots::new();
     vars.set_params(args.iter().map(|arg| argument_value(arg)).collect());
@@ -91,6 +99,8 @@ pub async fn execute(
         desktop,
         browser,
         windows,
+        screen,
+        a11y,
         &mut vars,
         &mut logs,
         &mut trace,
@@ -101,6 +111,7 @@ pub async fn execute(
         false,
         0,
         input,
+        file,
     )
     .await;
     let released = release_held(desktop, &mut held, dry_run).await;
@@ -128,6 +139,8 @@ fn run_ops<'a>(
     desktop: &'a mut impl DesktopInput,
     browser: &'a mut impl Browser,
     windows: &'a mut impl WindowControl,
+    screen: &'a mut impl ScreenCapture,
+    a11y: &'a mut impl A11yControl,
     vars: &'a mut Slots,
     logs: &'a mut Vec<String>,
     trace: &'a mut Vec<String>,
@@ -138,14 +151,15 @@ fn run_ops<'a>(
     in_fn: bool,
     depth: usize,
     input: &'a mut dyn BufRead,
+    file: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Halt>, RuntimeError>> + 'a>> {
     Box::pin(async move {
         for op in ops {
             match &op.kind {
                 OpKind::Assign { name, expr } => {
                     let value = match eval_call(
-                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        expr, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -163,8 +177,8 @@ fn run_ops<'a>(
                 }
                 OpKind::Print { expr } => {
                     let value = match eval_call(
-                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        expr, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -231,8 +245,8 @@ fn run_ops<'a>(
                 }
                 OpKind::Return { expr } => {
                     let value = match eval_call(
-                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        expr, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -244,8 +258,9 @@ fn run_ops<'a>(
                 }
                 OpKind::Call { name, args } => {
                     match invoke(
-                        name, args, op, source, env, dry_run, desktop, browser, windows, vars,
-                        logs, trace, guard, pointer, held, functions, depth, input,
+                        name, args, op, source, env, dry_run, desktop, browser, windows, screen,
+                        a11y, vars, logs, trace, guard, pointer, held, functions, depth, input,
+                        file,
                     )
                     .await?
                     {
@@ -439,15 +454,31 @@ fn run_ops<'a>(
                     let source_js = eval(&evaled.source, vars, env, &op.span, source)?.as_text();
                     trace.push("web.eval".to_owned());
                     if !dry_run {
-                        let value = browser
-                            .eval(&source_js)
-                            .await
-                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
-                        if let Some(name) = &evaled.into {
-                            vars.assign(name, Value::Str(value), in_fn);
+                        if evaled.json {
+                            let raw = browser
+                                .eval_json_value(&source_js)
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                            let value = read::from_json(&raw, false, 0)
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                            if let Some(name) = &evaled.into {
+                                vars.assign(name, value, in_fn);
+                            }
+                        } else {
+                            let value = browser
+                                .eval(&source_js)
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                            if let Some(name) = &evaled.into {
+                                vars.assign(name, Value::Str(value), in_fn);
+                            }
                         }
                     } else if let Some(name) = &evaled.into {
-                        vars.assign(name, Value::Str(String::new()), in_fn);
+                        if evaled.json {
+                            vars.assign(name, Value::Null, in_fn);
+                        } else {
+                            vars.assign(name, Value::Str(String::new()), in_fn);
+                        }
                     }
                 }
                 OpKind::WebMove(mv) => {
@@ -475,6 +506,154 @@ fn run_ops<'a>(
                             .await
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                     }
+                }
+                OpKind::WebTabs { into } => {
+                    trace.push(format!("web.tabs into ${into}"));
+                    let tabs = if dry_run {
+                        vec![TabInfo {
+                            index: 0,
+                            title: "<dry-run>".to_owned(),
+                            url: String::new(),
+                            active: true,
+                        }]
+                    } else {
+                        browser
+                            .tabs()
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(
+                        into,
+                        Value::List(tabs.into_iter().map(tab_value).collect()),
+                        in_fn,
+                    );
+                }
+                OpKind::WebTab(tab) => {
+                    match tab {
+                        wand_ir::WebTab::Index(index) => {
+                            let index = i64::from(eval_int(index, vars, env, &op.span, source)?);
+                            trace.push(format!("web.tab {index}"));
+                            if !dry_run {
+                                browser.switch_tab_index(index).await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })?;
+                            }
+                        }
+                        wand_ir::WebTab::Title(title) => {
+                            let title = eval(title, vars, env, &op.span, source)?.as_text();
+                            trace.push(format!("web.tab title={title}"));
+                            if !dry_run {
+                                browser.switch_tab_title(&title).await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })?;
+                            }
+                        }
+                        wand_ir::WebTab::Url(url) => {
+                            let url = eval(url, vars, env, &op.span, source)?.as_text();
+                            trace.push(format!("web.tab url={url}"));
+                            if !dry_run {
+                                browser.switch_tab_url(&url).await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })?;
+                            }
+                        }
+                        wand_ir::WebTab::New(url) => {
+                            let url = eval(url, vars, env, &op.span, source)?.as_text();
+                            trace.push(format!("web.tab new {url}"));
+                            if !dry_run {
+                                browser.new_tab(&url).await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })?;
+                            }
+                        }
+                        wand_ir::WebTab::Close => {
+                            trace.push("web.tab close".to_owned());
+                            if !dry_run {
+                                browser.close_tab().await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })?;
+                            }
+                        }
+                    }
+                }
+                OpKind::WebFrame { main, selector } => {
+                    if *main {
+                        trace.push("web.frame main".to_owned());
+                        if !dry_run {
+                            browser
+                                .frame(None)
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        }
+                    } else if let Some(selector) = selector {
+                        let selector = eval(selector, vars, env, &op.span, source)?.as_text();
+                        trace.push(format!("web.frame {selector}"));
+                        if !dry_run {
+                            browser
+                                .frame(Some(&selector))
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        }
+                    }
+                }
+                OpKind::WebDialog { accept, prompt } => {
+                    let prompt = match prompt {
+                        Some(prompt) => Some(eval(prompt, vars, env, &op.span, source)?.as_text()),
+                        None => None,
+                    };
+                    trace.push(if *accept {
+                        "web.dialog accept".to_owned()
+                    } else {
+                        "web.dialog dismiss".to_owned()
+                    });
+                    if !dry_run {
+                        browser
+                            .set_dialog_policy(*accept, prompt.as_deref())
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebUpload { selector, paths } => {
+                    let selector = eval(selector, vars, env, &op.span, source)?.as_text();
+                    let mut files = Vec::new();
+                    for path in paths {
+                        let path = eval(path, vars, env, &op.span, source)?.as_text();
+                        let absolute = absolute_path(&path)
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                        if !absolute.is_file() {
+                            return Err(RuntimeError::new(
+                                op.span.clone(),
+                                format!("cannot read {}", absolute.display()),
+                            ));
+                        }
+                        files.push(absolute.display().to_string());
+                    }
+                    trace.push(format!("web.upload {selector}"));
+                    if !dry_run {
+                        browser
+                            .upload(&selector, &files)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WebDownload { dir, timeout, into } => {
+                    let dir = match dir {
+                        Some(dir) => Some(eval(dir, vars, env, &op.span, source)?.as_text()),
+                        None => None,
+                    };
+                    trace.push(format!("web.download into ${into}"));
+                    let path = if dry_run {
+                        "<dry-run>".to_owned()
+                    } else {
+                        browser
+                            .wait_download(
+                                dir.as_deref(),
+                                Duration::from_millis(timeout.as_millis()),
+                            )
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(into, Value::Str(path), in_fn);
                 }
                 OpKind::MouseMove(mv) => {
                     let x = eval_int(&mv.x, vars, env, &op.span, source)?;
@@ -597,9 +776,17 @@ fn run_ops<'a>(
                     }
                     held.set(hold.button, true);
                 }
-                OpKind::Shell { lines } => {
-                    trace.push("shell".to_owned());
-                    if shell_lines_blank(lines) {
+                OpKind::Shell {
+                    lines,
+                    into,
+                    status,
+                } => {
+                    if into.is_some() {
+                        trace.push(format!("shell into ${}", into.as_deref().unwrap_or("")));
+                    } else {
+                        trace.push("shell".to_owned());
+                    }
+                    if shell_lines_blank(lines) && into.is_none() && status.is_none() {
                         continue;
                     }
                     let fish = env
@@ -611,8 +798,9 @@ fn run_ops<'a>(
                     let mut script = Vec::with_capacity(lines.len());
                     for line in lines {
                         match interpolate_shell_line(
-                            line, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, held, functions, depth, input, fish,
+                            line, op, source, env, dry_run, desktop, browser, windows, screen,
+                            a11y, vars, logs, trace, guard, pointer, held, functions, depth, input,
+                            file, fish,
                         )
                         .await?
                         {
@@ -620,8 +808,26 @@ fn run_ops<'a>(
                             CallEnd::Exit(code) => return Ok(Some(Halt::Exit(code))),
                         }
                     }
-                    if !dry_run {
-                        run_shell(&script, env, &op.span)?;
+                    if dry_run {
+                        if let Some(name) = into {
+                            vars.assign(name, Value::Str(String::new()), in_fn);
+                        }
+                        if let Some(name) = status {
+                            vars.assign(name, Value::Int(0), in_fn);
+                        }
+                        continue;
+                    }
+                    let (captured, code) = run_shell(&script, env, &op.span, into.is_some())?;
+                    if let Some(name) = into {
+                        vars.assign(name, Value::Str(captured.unwrap_or_default()), in_fn);
+                    }
+                    if let Some(name) = status {
+                        vars.assign(name, Value::Int(i64::from(code)), in_fn);
+                    } else if code != 0 {
+                        return Err(RuntimeError::new(
+                            op.span.clone(),
+                            format!("shell exited with status {code}"),
+                        ));
                     }
                 }
                 OpKind::MouseUp(hold) => {
@@ -686,8 +892,8 @@ fn run_ops<'a>(
                     trace.push(format!("if {flag}"));
                     let body = if flag { then_body } else { else_body };
                     if let Some(halt) = run_ops(
-                        body, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                        guard, pointer, held, functions, in_fn, depth, input,
+                        body, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                        logs, trace, guard, pointer, held, functions, in_fn, depth, input, file,
                     )
                     .await?
                     {
@@ -708,8 +914,9 @@ fn run_ops<'a>(
                             vars.assign(name, Value::Int(i64::from(step)), in_fn);
                         }
                         if let Some(halt) = run_ops(
-                            body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, held, functions, in_fn, depth, input,
+                            body, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                            vars, logs, trace, guard, pointer, held, functions, in_fn, depth,
+                            input, file,
                         )
                         .await?
                         {
@@ -728,8 +935,9 @@ fn run_ops<'a>(
                             break;
                         }
                         if let Some(halt) = run_ops(
-                            body, source, env, dry_run, desktop, browser, windows, vars, logs,
-                            trace, guard, pointer, held, functions, in_fn, depth, input,
+                            body, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                            vars, logs, trace, guard, pointer, held, functions, in_fn, depth,
+                            input, file,
                         )
                         .await?
                         {
@@ -737,6 +945,62 @@ fn run_ops<'a>(
                                 Halt::Break => break,
                                 Halt::Exit(code) => return Ok(Some(Halt::Exit(code))),
                                 Halt::Return(value) => return Ok(Some(Halt::Return(value))),
+                            }
+                        }
+                    }
+                }
+                OpKind::For {
+                    first,
+                    second,
+                    iterable,
+                    body,
+                } => {
+                    let value = eval(iterable, vars, env, &op.span, source)?;
+                    trace.push("for".to_owned());
+                    let steps = for_steps(value, second.is_some(), &op.span)?;
+                    for (left, right) in steps {
+                        vars.assign(first, left, in_fn);
+                        if let (Some(name), Some(item)) = (second, right) {
+                            vars.assign(name, item, in_fn);
+                        }
+                        if let Some(halt) = run_ops(
+                            body, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                            vars, logs, trace, guard, pointer, held, functions, in_fn, depth,
+                            input, file,
+                        )
+                        .await?
+                        {
+                            match halt {
+                                Halt::Break => break,
+                                Halt::Exit(code) => return Ok(Some(Halt::Exit(code))),
+                                Halt::Return(value) => return Ok(Some(Halt::Return(value))),
+                            }
+                        }
+                    }
+                }
+                OpKind::Try { body, else_body } => {
+                    trace.push("try".to_owned());
+                    match run_ops(
+                        body, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                        logs, trace, guard, pointer, held, functions, in_fn, depth, input, file,
+                    )
+                    .await
+                    {
+                        Ok(halt) => {
+                            if halt.is_some() {
+                                return Ok(halt);
+                            }
+                        }
+                        Err(err) => {
+                            vars.assign("error", error_value(&err, source, file), in_fn);
+                            if let Some(halt) = run_ops(
+                                else_body, source, env, dry_run, desktop, browser, windows, screen,
+                                a11y, vars, logs, trace, guard, pointer, held, functions, in_fn,
+                                depth, input, file,
+                            )
+                            .await?
+                            {
+                                return Ok(Some(halt));
                             }
                         }
                     }
@@ -904,6 +1168,167 @@ fn run_ops<'a>(
                             .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
                     }
                 }
+                OpKind::WinMove { target, x, y } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    let x = eval_int(x, vars, env, &op.span, source)?;
+                    let y = eval_int(y, vars, env, &op.span, source)?;
+                    trace.push(format!("win.move {x} {y}"));
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .move_to(&target, x, y)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WinResize { target, w, h } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    let w = eval_int(w, vars, env, &op.span, source)?;
+                    let h = eval_int(h, vars, env, &op.span, source)?;
+                    trace.push(format!("win.resize {w} {h}"));
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .resize(&target, w, h)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WinMaximize { target, on } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    trace.push(if *on {
+                        "win.maximize".to_owned()
+                    } else {
+                        "win.maximize off".to_owned()
+                    });
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .maximize(&target, *on)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::WinWorkspace { target, workspace } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    let workspace = eval(workspace, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("win.workspace {workspace}"));
+                    if !dry_run {
+                        let target = window_target(&value, &op.span)?;
+                        windows
+                            .set_workspace(&target, &workspace)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                    }
+                }
+                OpKind::ScreenShot { path, region } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("screen.shot {path}"));
+                    if !dry_run {
+                        let mut frame = screen
+                            .capture()
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        if let Some((x, y, w, h)) = region {
+                            frame = frame
+                                .crop_logical(
+                                    eval_int(x, vars, env, &op.span, source)?,
+                                    eval_int(y, vars, env, &op.span, source)?,
+                                    eval_int(w, vars, env, &op.span, source)?,
+                                    eval_int(h, vars, env, &op.span, source)?,
+                                )
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        }
+                        let bytes = wand_screen::encode_png(&frame)
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        if let Some(parent) = std::path::Path::new(&path).parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            std::fs::create_dir_all(parent).map_err(|err| {
+                                RuntimeError::new(
+                                    op.span.clone(),
+                                    format!("cannot write {path}: {err}"),
+                                )
+                            })?;
+                        }
+                        std::fs::write(&path, bytes).map_err(|err| {
+                            RuntimeError::new(
+                                op.span.clone(),
+                                format!("cannot write {path}: {err}"),
+                            )
+                        })?;
+                    }
+                }
+                OpKind::ScreenPixel { x, y, into } => {
+                    let x = eval_int(x, vars, env, &op.span, source)?;
+                    let y = eval_int(y, vars, env, &op.span, source)?;
+                    trace.push(format!("screen.pixel {x} {y} into ${into}"));
+                    let color = if dry_run {
+                        "#000000".to_owned()
+                    } else {
+                        let frame = screen
+                            .capture()
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        pixel_color(&frame, x, y)
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(into, Value::Str(color), in_fn);
+                }
+                OpKind::ScreenFind {
+                    path,
+                    region,
+                    threshold,
+                    timeout,
+                    exact,
+                    into,
+                } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("screen.find {path} into ${into}"));
+                    let hit = if dry_run {
+                        Value::Null
+                    } else {
+                        let needle_bytes = std::fs::read(&path).map_err(|err| {
+                            RuntimeError::new(op.span.clone(), format!("cannot read {path}: {err}"))
+                        })?;
+                        let needle = wand_screen::decode_png(&needle_bytes)
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        let deadline =
+                            std::time::Instant::now() + Duration::from_millis(timeout.as_millis());
+                        loop {
+                            let mut frame = screen
+                                .capture()
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                            if let Some((x, y, w, h)) = region {
+                                frame = frame
+                                    .crop_logical(
+                                        eval_int(x, vars, env, &op.span, source)?,
+                                        eval_int(y, vars, env, &op.span, source)?,
+                                        eval_int(w, vars, env, &op.span, source)?,
+                                        eval_int(h, vars, env, &op.span, source)?,
+                                    )
+                                    .map_err(|err| {
+                                        RuntimeError::new(op.span.clone(), err.message)
+                                    })?;
+                            }
+                            match find_template(&frame, &needle, *threshold, *exact)
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            {
+                                Some(found) => {
+                                    break hit_value(found);
+                                }
+                                None if std::time::Instant::now() >= deadline => {
+                                    break Value::Null;
+                                }
+                                None => {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                        }
+                    };
+                    vars.assign(into, hit, in_fn);
+                }
                 OpKind::WinGuard(guarded) => {
                     trace.push("win.guard".to_owned());
                     *guard = Some(ActiveGuard {
@@ -915,6 +1340,321 @@ fn run_ops<'a>(
                 OpKind::WinGuardOff => {
                     trace.push("win.guard off".to_owned());
                     *guard = None;
+                }
+                OpKind::ReadText { path, into } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("read.text {path} into ${into}"));
+                    let text = read::read_text(&path)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                    vars.assign(into, Value::Str(text), in_fn);
+                }
+                OpKind::ReadLines { path, into } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("read.lines {path} into ${into}"));
+                    let lines = read::read_lines(&path)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                    vars.assign(into, Value::List(lines), in_fn);
+                }
+                OpKind::ReadJson {
+                    path,
+                    into,
+                    floats_error,
+                } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("read.json {path} into ${into}"));
+                    let value = read::read_json(&path, *floats_error)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                    vars.assign(into, value, in_fn);
+                }
+                OpKind::ReadCsv {
+                    path,
+                    into,
+                    header,
+                    delimiter,
+                } => {
+                    let path = eval(path, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("read.csv {path} into ${into}"));
+                    let rows = read::read_csv(&path, *header, *delimiter)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                    vars.assign(into, Value::List(rows), in_fn);
+                }
+                OpKind::ParseJson {
+                    text,
+                    into,
+                    floats_error,
+                } => {
+                    let text = eval(text, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("parse.json into ${into}"));
+                    let value = read::parse_json(&text, *floats_error)
+                        .map_err(|err| RuntimeError::new(op.span.clone(), err))?;
+                    vars.assign(into, value, in_fn);
+                }
+                OpKind::Append { list, value } => {
+                    let item = eval(value, vars, env, &op.span, source)?;
+                    trace.push(format!("append ${list}"));
+                    let Some(Value::List(items)) = vars.get(list).cloned() else {
+                        return Err(RuntimeError::new(op.span.clone(), "append needs a list"));
+                    };
+                    let mut items = items;
+                    items.push(item);
+                    vars.assign(list, Value::List(items), in_fn);
+                }
+                OpKind::WinExists { title, class, into } => {
+                    let title = eval(title, vars, env, &op.span, source)?.as_text();
+                    let class = optional_text(class, vars, env, &op.span, source)?;
+                    trace.push(format!("win.exists {title} into ${into}"));
+                    let found = if dry_run {
+                        true
+                    } else {
+                        windows
+                            .list()
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            .iter()
+                            .any(|window| {
+                                window.title.contains(&title)
+                                    && class.as_deref().is_none_or(|class| window.class == class)
+                            })
+                    };
+                    vars.assign(into, Value::Bool(found), in_fn);
+                }
+                OpKind::WebExists {
+                    selector,
+                    state,
+                    timeout,
+                    into,
+                } => {
+                    let selector = eval(selector, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("web.exists {selector} into ${into}"));
+                    let found = if dry_run {
+                        true
+                    } else {
+                        let state = match state {
+                            wand_syntax::ElementState::Visible => ElementState::Visible,
+                            wand_syntax::ElementState::Hidden => ElementState::Hidden,
+                            wand_syntax::ElementState::Attached => ElementState::Attached,
+                        };
+                        browser
+                            .exists(&selector, state, Duration::from_millis(timeout.as_millis()))
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(into, Value::Bool(found), in_fn);
+                }
+                OpKind::UiFind {
+                    name,
+                    role,
+                    app,
+                    index,
+                    exact,
+                    into,
+                } => {
+                    let query =
+                        ui_query(name, role, app, index, *exact, vars, env, &op.span, source)?;
+                    trace.push(format!("ui.find {} into ${into}", query.name));
+                    let element = if dry_run {
+                        dry_element(&query.name)
+                    } else {
+                        a11y.find(&query)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            .ok_or_else(|| {
+                                RuntimeError::new(
+                                    op.span.clone(),
+                                    format!("no element matching {}", query.name),
+                                )
+                            })?
+                    };
+                    vars.assign(into, element_value(&element), in_fn);
+                }
+                OpKind::UiExists {
+                    name,
+                    role,
+                    app,
+                    index,
+                    exact,
+                    into,
+                } => {
+                    let query =
+                        ui_query(name, role, app, index, *exact, vars, env, &op.span, source)?;
+                    trace.push(format!("ui.exists {} into ${into}", query.name));
+                    let found = if dry_run {
+                        true
+                    } else {
+                        a11y.find(&query)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            .is_some()
+                    };
+                    vars.assign(into, Value::Bool(found), in_fn);
+                }
+                OpKind::UiWait {
+                    name,
+                    role,
+                    app,
+                    index,
+                    exact,
+                    timeout,
+                    into,
+                } => {
+                    let query =
+                        ui_query(name, role, app, index, *exact, vars, env, &op.span, source)?;
+                    trace.push(format!("ui.wait {} into ${into}", query.name));
+                    let element =
+                        if dry_run {
+                            dry_element(&query.name)
+                        } else {
+                            let deadline = std::time::Instant::now()
+                                + Duration::from_millis(timeout.as_millis());
+                            loop {
+                                if let Some(found) = a11y.find(&query).await.map_err(|err| {
+                                    RuntimeError::new(op.span.clone(), err.message)
+                                })? {
+                                    break found;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    return Err(RuntimeError::new(
+                                        op.span.clone(),
+                                        format!("timed out waiting for {}", query.name),
+                                    ));
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        };
+                    vars.assign(into, element_value(&element), in_fn);
+                }
+                OpKind::UiClick {
+                    target,
+                    role,
+                    app,
+                    index,
+                    exact,
+                    via,
+                } => {
+                    let value = eval(target, vars, env, &op.span, source)?;
+                    trace.push("ui.click".to_owned());
+                    if !dry_run {
+                        let element = resolve_ui_element(
+                            &value, role, app, index, *exact, a11y, vars, env, &op.span, source,
+                        )
+                        .await?;
+                        ui_click_element(
+                            &element,
+                            click_via(*via),
+                            a11y,
+                            desktop,
+                            windows,
+                            guard,
+                            vars,
+                            env,
+                            source,
+                            &op.span,
+                            pointer,
+                        )
+                        .await?;
+                    }
+                }
+                OpKind::UiType {
+                    name,
+                    text,
+                    role,
+                    app,
+                    index,
+                    exact,
+                } => {
+                    let query =
+                        ui_query(name, role, app, index, *exact, vars, env, &op.span, source)?;
+                    let text = eval(text, vars, env, &op.span, source)?.as_text();
+                    trace.push(format!("ui.type {} {text}", query.name));
+                    if !dry_run {
+                        let element = a11y
+                            .find(&query)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            .ok_or_else(|| {
+                                RuntimeError::new(
+                                    op.span.clone(),
+                                    format!("no element matching {}", query.name),
+                                )
+                            })?;
+                        let set = a11y
+                            .set_text(&element, &text)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        if !set {
+                            ui_click_element(
+                                &element,
+                                ClickVia::Auto,
+                                a11y,
+                                desktop,
+                                windows,
+                                guard,
+                                vars,
+                                env,
+                                source,
+                                &op.span,
+                                pointer,
+                            )
+                            .await?;
+                            check_guard(guard, windows, vars, env, source, &op.span).await?;
+                            let keys = parse_chord("ctrl+a")
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                            desktop
+                                .hotkey(&keys)
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                            desktop
+                                .type_text(&text, Duration::from_millis(0))
+                                .await
+                                .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?;
+                        }
+                    }
+                }
+                OpKind::UiRead {
+                    name,
+                    role,
+                    app,
+                    index,
+                    exact,
+                    into,
+                } => {
+                    let query =
+                        ui_query(name, role, app, index, *exact, vars, env, &op.span, source)?;
+                    trace.push(format!("ui.read {} into ${into}", query.name));
+                    let text = if dry_run {
+                        query.name.clone()
+                    } else {
+                        let element = a11y
+                            .find(&query)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                            .ok_or_else(|| {
+                                RuntimeError::new(
+                                    op.span.clone(),
+                                    format!("no element matching {}", query.name),
+                                )
+                            })?;
+                        a11y.read(&element)
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(into, Value::Str(text), in_fn);
+                }
+                OpKind::UiList { app, into } => {
+                    let app = optional_text(app, vars, env, &op.span, source)?;
+                    trace.push(format!("ui.list into ${into}"));
+                    let items = if dry_run {
+                        Vec::new()
+                    } else {
+                        a11y.list(app.as_deref())
+                            .await
+                            .map_err(|err| RuntimeError::new(op.span.clone(), err.message))?
+                    };
+                    vars.assign(
+                        into,
+                        Value::List(items.iter().map(element_value).collect()),
+                        in_fn,
+                    );
                 }
             }
         }
@@ -937,6 +1677,8 @@ fn eval_call<'a>(
     desktop: &'a mut impl DesktopInput,
     browser: &'a mut impl Browser,
     windows: &'a mut impl WindowControl,
+    screen: &'a mut impl ScreenCapture,
+    a11y: &'a mut impl A11yControl,
     vars: &'a mut Slots,
     logs: &'a mut Vec<String>,
     trace: &'a mut Vec<String>,
@@ -946,13 +1688,14 @@ fn eval_call<'a>(
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
     input: &'a mut dyn BufRead,
+    file: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallEnd, RuntimeError>> + 'a>> {
     Box::pin(async move {
         match expr {
             Expr::Call { name, args } => {
                 invoke(
-                    name, args, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                    trace, guard, pointer, held, functions, depth, input,
+                    name, args, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                    vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await
             }
@@ -962,8 +1705,9 @@ fn eval_call<'a>(
                     let value = match part {
                         wand_ir::Part::Group(inner) => {
                             match eval_call(
-                                inner, op, source, env, dry_run, desktop, browser, windows, vars,
-                                logs, trace, guard, pointer, held, functions, depth, input,
+                                inner, op, source, env, dry_run, desktop, browser, windows, screen,
+                                a11y, vars, logs, trace, guard, pointer, held, functions, depth,
+                                input, file,
                             )
                             .await?
                             {
@@ -987,8 +1731,8 @@ fn eval_call<'a>(
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
                     match eval_call(
-                        item, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        item, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -1002,8 +1746,8 @@ fn eval_call<'a>(
                 let mut values = std::collections::BTreeMap::new();
                 for (key, expr) in entries {
                     match eval_call(
-                        expr, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        expr, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -1017,8 +1761,8 @@ fn eval_call<'a>(
             }
             Expr::Field { base, field } => {
                 let value = match eval_call(
-                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    base, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1039,8 +1783,8 @@ fn eval_call<'a>(
             }
             Expr::Index { base, index } => {
                 let value = match eval_call(
-                    base, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    base, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1051,8 +1795,8 @@ fn eval_call<'a>(
                     return Err(RuntimeError::new(op.span.clone(), "index needs a list"));
                 };
                 let index = match eval_call(
-                    index, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    index, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1078,8 +1822,8 @@ fn eval_call<'a>(
             }
             Expr::Unary { op: unary, expr } => {
                 let value = match eval_call(
-                    expr, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    expr, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1099,8 +1843,8 @@ fn eval_call<'a>(
                 right,
             } => {
                 let left = match eval_call(
-                    left, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    left, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1120,8 +1864,8 @@ fn eval_call<'a>(
                         return Ok(CallEnd::Value(Value::Bool(flag)));
                     }
                     let right = match eval_call(
-                        right, op, source, env, dry_run, desktop, browser, windows, vars, logs,
-                        trace, guard, pointer, held, functions, depth, input,
+                        right, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
                     )
                     .await?
                     {
@@ -1137,8 +1881,8 @@ fn eval_call<'a>(
                     };
                 }
                 let right = match eval_call(
-                    right, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    right, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1146,6 +1890,21 @@ fn eval_call<'a>(
                     CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
                 };
                 crate::value::combine(*binary, left, right, &op.span).map(CallEnd::Value)
+            }
+            Expr::Builtin { name, args } => {
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    match eval_call(
+                        arg, op, source, env, dry_run, desktop, browser, windows, screen, a11y,
+                        vars, logs, trace, guard, pointer, held, functions, depth, input, file,
+                    )
+                    .await?
+                    {
+                        CallEnd::Value(value) => values.push(value),
+                        CallEnd::Exit(code) => return Ok(CallEnd::Exit(code)),
+                    }
+                }
+                apply_builtin(name, &values, &op.span).map(CallEnd::Value)
             }
             _ => eval(expr, vars, env, &op.span, source).map(CallEnd::Value),
         }
@@ -1163,6 +1922,8 @@ fn invoke<'a>(
     desktop: &'a mut impl DesktopInput,
     browser: &'a mut impl Browser,
     windows: &'a mut impl WindowControl,
+    screen: &'a mut impl ScreenCapture,
+    a11y: &'a mut impl A11yControl,
     vars: &'a mut Slots,
     logs: &'a mut Vec<String>,
     trace: &'a mut Vec<String>,
@@ -1172,6 +1933,7 @@ fn invoke<'a>(
     functions: &'a HashMap<String, &'a Function>,
     depth: usize,
     input: &'a mut dyn BufRead,
+    file: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallEnd, RuntimeError>> + 'a>> {
     Box::pin(async move {
         if depth >= 64 {
@@ -1189,8 +1951,8 @@ fn invoke<'a>(
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             match eval_call(
-                arg, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace, guard,
-                pointer, held, functions, depth, input,
+                arg, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars, logs,
+                trace, guard, pointer, held, functions, depth, input, file,
             )
             .await?
             {
@@ -1234,6 +1996,8 @@ fn invoke<'a>(
             desktop,
             browser,
             windows,
+            screen,
+            a11y,
             vars,
             logs,
             trace,
@@ -1244,6 +2008,7 @@ fn invoke<'a>(
             true,
             depth + 1,
             input,
+            file,
         )
         .await?;
         vars.pop_scope();
@@ -1407,6 +2172,26 @@ async fn move_human(
     }
 }
 
+fn tab_value(tab: TabInfo) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("index".to_owned(), Value::Int(tab.index));
+    map.insert("title".to_owned(), Value::Str(tab.title));
+    map.insert("url".to_owned(), Value::Str(tab.url));
+    map.insert("active".to_owned(), Value::Bool(tab.active));
+    Value::Map(map)
+}
+
+fn absolute_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .map_err(|err| format!("cannot resolve {}: {err}", path.display()))
+    }
+}
+
 fn eval_int(
     expr: &Expr,
     vars: &Slots,
@@ -1456,6 +2241,17 @@ fn dry_window() -> WindowInfo {
         class: String::new(),
         pid: 0,
         handle: "<dry-run>".to_owned(),
+        geometry: Some(wand_window::Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        }),
+        focused: None,
+        minimized: None,
+        maximized: None,
+        workspace: None,
+        tiled: None,
     }
 }
 
@@ -1465,6 +2261,248 @@ fn window_value(info: &WindowInfo) -> Value {
     map.insert("class".to_owned(), Value::Str(info.class.clone()));
     map.insert("pid".to_owned(), Value::Int(i64::from(info.pid)));
     map.insert("handle".to_owned(), Value::Str(info.handle.clone()));
+    match info.geometry {
+        Some(rect) => {
+            map.insert("x".to_owned(), Value::Int(i64::from(rect.x)));
+            map.insert("y".to_owned(), Value::Int(i64::from(rect.y)));
+            map.insert("w".to_owned(), Value::Int(i64::from(rect.w)));
+            map.insert("h".to_owned(), Value::Int(i64::from(rect.h)));
+        }
+        None => {
+            map.insert("x".to_owned(), Value::Null);
+            map.insert("y".to_owned(), Value::Null);
+            map.insert("w".to_owned(), Value::Null);
+            map.insert("h".to_owned(), Value::Null);
+        }
+    }
+    map.insert(
+        "focused".to_owned(),
+        info.focused.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "minimized".to_owned(),
+        info.minimized.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "maximized".to_owned(),
+        info.maximized.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "workspace".to_owned(),
+        info.workspace
+            .clone()
+            .map(Value::Str)
+            .unwrap_or(Value::Null),
+    );
+    Value::Map(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui_query(
+    name: &Expr,
+    role: &Option<Expr>,
+    app: &Option<Expr>,
+    index: &Option<Expr>,
+    exact: bool,
+    vars: &Slots,
+    env: &Env,
+    span: &wand_syntax::Span,
+    source: &str,
+) -> Result<A11yQuery, RuntimeError> {
+    Ok(A11yQuery {
+        name: eval(name, vars, env, span, source)?.as_text(),
+        role: optional_text(role, vars, env, span, source)?,
+        app: optional_text(app, vars, env, span, source)?,
+        index: ui_index(index, vars, env, span, source)?,
+        exact,
+    })
+}
+
+fn ui_index(
+    index: &Option<Expr>,
+    vars: &Slots,
+    env: &Env,
+    span: &wand_syntax::Span,
+    source: &str,
+) -> Result<usize, RuntimeError> {
+    let Some(index) = index else {
+        return Ok(0);
+    };
+    let value = eval_int(index, vars, env, span, source)?;
+    usize::try_from(value)
+        .map_err(|_| RuntimeError::new(span.clone(), "index must not be negative"))
+}
+
+fn click_via(via: wand_syntax::UiVia) -> ClickVia {
+    match via {
+        wand_syntax::UiVia::Auto => ClickVia::Auto,
+        wand_syntax::UiVia::Action => ClickVia::Action,
+        wand_syntax::UiVia::Mouse => ClickVia::Mouse,
+    }
+}
+
+fn dry_element(name: &str) -> A11yElement {
+    A11yElement {
+        name: name.to_owned(),
+        role: String::new(),
+        app: String::new(),
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        enabled: true,
+        focused: false,
+        actions: Vec::new(),
+        text: name.to_owned(),
+        bus_name: String::new(),
+        path: String::new(),
+    }
+}
+
+fn element_value(element: &A11yElement) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("name".to_owned(), Value::Str(element.name.clone()));
+    map.insert("role".to_owned(), Value::Str(element.role.clone()));
+    map.insert("app".to_owned(), Value::Str(element.app.clone()));
+    map.insert("x".to_owned(), Value::Int(i64::from(element.x)));
+    map.insert("y".to_owned(), Value::Int(i64::from(element.y)));
+    map.insert("w".to_owned(), Value::Int(i64::from(element.w)));
+    map.insert("h".to_owned(), Value::Int(i64::from(element.h)));
+    map.insert("cx".to_owned(), Value::Int(i64::from(element.cx())));
+    map.insert("cy".to_owned(), Value::Int(i64::from(element.cy())));
+    map.insert("enabled".to_owned(), Value::Bool(element.enabled));
+    map.insert("focused".to_owned(), Value::Bool(element.focused));
+    map.insert(
+        "actions".to_owned(),
+        Value::List(
+            element
+                .actions
+                .iter()
+                .map(|name| Value::Str(name.clone()))
+                .collect(),
+        ),
+    );
+    map.insert("bus_name".to_owned(), Value::Str(element.bus_name.clone()));
+    map.insert("path".to_owned(), Value::Str(element.path.clone()));
+    Value::Map(map)
+}
+
+fn element_from_value(
+    value: &Value,
+    span: &wand_syntax::Span,
+) -> Result<A11yElement, RuntimeError> {
+    let Value::Map(map) = value else {
+        return Err(RuntimeError::new(
+            span.clone(),
+            "ui.click expects a name or an element map",
+        ));
+    };
+    let text = |key: &str| map.get(key).map(Value::as_text).unwrap_or_default();
+    let number = |key: &str| match map.get(key) {
+        Some(Value::Int(value)) => i32::try_from(*value).unwrap_or(0),
+        Some(other) => other.as_text().parse().unwrap_or(0),
+        None => 0,
+    };
+    let flag = |key: &str| matches!(map.get(key), Some(Value::Bool(true)));
+    let actions = match map.get("actions") {
+        Some(Value::List(items)) => items.iter().map(Value::as_text).collect(),
+        _ => Vec::new(),
+    };
+    Ok(A11yElement {
+        name: text("name"),
+        role: text("role"),
+        app: text("app"),
+        x: number("x"),
+        y: number("y"),
+        w: number("w"),
+        h: number("h"),
+        enabled: flag("enabled"),
+        focused: flag("focused"),
+        actions,
+        text: text("name"),
+        bus_name: text("bus_name"),
+        path: text("path"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_ui_element(
+    value: &Value,
+    role: &Option<Expr>,
+    app: &Option<Expr>,
+    index: &Option<Expr>,
+    exact: bool,
+    a11y: &mut impl A11yControl,
+    vars: &Slots,
+    env: &Env,
+    span: &wand_syntax::Span,
+    source: &str,
+) -> Result<A11yElement, RuntimeError> {
+    if matches!(value, Value::Map(_)) {
+        return element_from_value(value, span);
+    }
+    let query = A11yQuery {
+        name: value.as_text(),
+        role: optional_text(role, vars, env, span, source)?,
+        app: optional_text(app, vars, env, span, source)?,
+        index: ui_index(index, vars, env, span, source)?,
+        exact,
+    };
+    a11y.find(&query)
+        .await
+        .map_err(|err| RuntimeError::new(span.clone(), err.message))?
+        .ok_or_else(|| {
+            RuntimeError::new(span.clone(), format!("no element matching {}", query.name))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ui_click_element(
+    element: &A11yElement,
+    via: ClickVia,
+    a11y: &mut impl A11yControl,
+    desktop: &mut impl DesktopInput,
+    windows: &mut impl WindowControl,
+    guard: &Option<ActiveGuard>,
+    vars: &Slots,
+    env: &Env,
+    source: &str,
+    span: &wand_syntax::Span,
+    pointer: &mut (i32, i32),
+) -> Result<(), RuntimeError> {
+    match a11y
+        .click(element, via)
+        .await
+        .map_err(|err| RuntimeError::new(span.clone(), err.message))?
+    {
+        ClickResult::Action => Ok(()),
+        ClickResult::NeedMouse { x, y } => {
+            check_guard(guard, windows, vars, env, source, span).await?;
+            desktop
+                .move_pointer(x, y, false, Duration::from_millis(0))
+                .await
+                .map_err(|err| RuntimeError::new(span.clone(), err.message))?;
+            desktop
+                .click(DeskButton::Left, 1)
+                .await
+                .map_err(|err| RuntimeError::new(span.clone(), err.message))?;
+            *pointer = (x, y);
+            Ok(())
+        }
+    }
+}
+
+fn hit_value(hit: wand_screen::MatchHit) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    let x = hit.x;
+    let y = hit.y;
+    map.insert("x".to_owned(), Value::Int(i64::from(x)));
+    map.insert("y".to_owned(), Value::Int(i64::from(y)));
+    map.insert("w".to_owned(), Value::Int(i64::from(hit.w)));
+    map.insert("h".to_owned(), Value::Int(i64::from(hit.h)));
+    map.insert("cx".to_owned(), Value::Int(i64::from(x + hit.w / 2)));
+    map.insert("cy".to_owned(), Value::Int(i64::from(y + hit.h / 2)));
+    map.insert("score".to_owned(), Value::Int(i64::from(hit.score)));
     Value::Map(map)
 }
 
@@ -1522,6 +2560,8 @@ async fn interpolate_shell_line(
     desktop: &mut impl DesktopInput,
     browser: &mut impl Browser,
     windows: &mut impl WindowControl,
+    screen: &mut impl ScreenCapture,
+    a11y: &mut impl A11yControl,
     vars: &mut Slots,
     logs: &mut Vec<String>,
     trace: &mut Vec<String>,
@@ -1531,6 +2571,7 @@ async fn interpolate_shell_line(
     functions: &HashMap<String, &Function>,
     depth: usize,
     input: &mut dyn BufRead,
+    file: &str,
     fish: bool,
 ) -> Result<CallEnd, RuntimeError> {
     let mut text = String::new();
@@ -1539,8 +2580,8 @@ async fn interpolate_shell_line(
             wand_ir::Part::Lit(lit) => text.push_str(lit),
             wand_ir::Part::Group(inner) => {
                 match eval_call(
-                    inner, op, source, env, dry_run, desktop, browser, windows, vars, logs, trace,
-                    guard, pointer, held, functions, depth, input,
+                    inner, op, source, env, dry_run, desktop, browser, windows, screen, a11y, vars,
+                    logs, trace, guard, pointer, held, functions, depth, input, file,
                 )
                 .await?
                 {
@@ -1580,37 +2621,109 @@ fn quote_shell(value: &str, fish: bool) -> String {
     }
 }
 
-fn run_shell(lines: &[String], env: &Env, span: &wand_syntax::Span) -> Result<(), RuntimeError> {
+fn run_shell(
+    lines: &[String],
+    env: &Env,
+    span: &wand_syntax::Span,
+    capture: bool,
+) -> Result<(Option<String>, i32), RuntimeError> {
     let Some(shell) = env.get("SHELL").filter(|shell| !shell.is_empty()) else {
         return Err(RuntimeError::new(span.clone(), "cannot run shell"));
     };
     let mut script = lines.join("\n");
     script.push('\n');
-    let mut child = std::process::Command::new(shell)
-        .stdin(std::process::Stdio::piped())
+    let mut command = std::process::Command::new(shell);
+    command.stdin(std::process::Stdio::piped());
+    if capture {
+        command.stdout(std::process::Stdio::piped());
+    }
+    let mut child = command
         .spawn()
         .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| RuntimeError::new(span.clone(), "cannot run shell"))?;
-    use std::io::Write;
+    use std::io::{Read, Write};
     stdin
         .write_all(script.as_bytes())
         .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
     drop(stdin);
+    let captured = if capture {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::new(span.clone(), "cannot run shell"))?;
+        let mut bytes = Vec::new();
+        stdout
+            .read_to_end(&mut bytes)
+            .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        Some(text)
+    } else {
+        None
+    };
     let status = child
         .wait()
         .map_err(|_| RuntimeError::new(span.clone(), "cannot run shell"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        let code = status.code().unwrap_or(1);
-        Err(RuntimeError::new(
-            span.clone(),
-            format!("shell exited with status {code}"),
-        ))
+    Ok((captured, exit_status_code(status)))
+}
+
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+fn for_steps(
+    value: Value,
+    paired: bool,
+    span: &wand_syntax::Span,
+) -> Result<Vec<(Value, Option<Value>)>, RuntimeError> {
+    match value {
+        Value::List(items) => {
+            if paired {
+                Ok(items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, item)| (Value::Int(index as i64), Some(item)))
+                    .collect())
+            } else {
+                Ok(items.into_iter().map(|item| (item, None)).collect())
+            }
+        }
+        Value::Map(map) if paired => Ok(map
+            .into_iter()
+            .map(|(key, value)| (Value::Str(key), Some(value)))
+            .collect()),
+        Value::Map(_) => Err(RuntimeError::new(span.clone(), "for needs a list")),
+        _ if paired => Err(RuntimeError::new(span.clone(), "for needs a list or a map")),
+        _ => Err(RuntimeError::new(span.clone(), "for needs a list")),
+    }
+}
+
+fn error_value(err: &RuntimeError, source: &str, file: &str) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("message".to_owned(), Value::Str(err.message.clone()));
+    map.insert("line".to_owned(), Value::Int(line_of(source, &err.span)));
+    map.insert("file".to_owned(), Value::Str(file.to_owned()));
+    Value::Map(map)
+}
+
+fn line_of(source: &str, span: &wand_syntax::Span) -> i64 {
+    let end = span.start.min(source.len());
+    source[..end].bytes().filter(|byte| *byte == b'\n').count() as i64 + 1
 }
 
 fn button_word(button: Button) -> &'static str {
@@ -1701,8 +2814,11 @@ mod tests {
                 &mut desktop,
                 &mut browser,
                 &mut windows,
+                &mut wand_screen::MockScreen::default(),
+                &mut wand_a11y::MockA11y::default(),
                 &[],
                 &mut std::io::empty(),
+                "script.wand",
             ))?;
         Ok(Ran {
             outcome,
@@ -2002,6 +3118,7 @@ mod tests {
                 class: "invoice-editor".to_owned(),
                 pid: 9,
                 handle: "w1".to_owned(),
+                ..wand_window::WindowInfo::default()
             }],
             ..wand_window::MockWindow::default()
         };
@@ -2279,8 +3396,11 @@ mod tests {
                 &mut desktop,
                 &mut browser,
                 &mut windows,
+                &mut wand_screen::MockScreen::default(),
+                &mut wand_a11y::MockA11y::default(),
                 &[],
                 &mut std::io::empty(),
+                "script.wand",
             ))
             .unwrap_err();
         assert!(err.message.contains("assert"));
@@ -2366,6 +3486,7 @@ mod tests {
                 class: "notes".to_owned(),
                 pid: 4,
                 handle: "n1".to_owned(),
+                ..wand_window::WindowInfo::default()
             }],
             active: Some("other".to_owned()),
             ..wand_window::MockWindow::default()
@@ -2396,6 +3517,7 @@ mod tests {
                     class: "notes".to_owned(),
                     pid: 4,
                     handle: "n1".to_owned(),
+                    ..wand_window::WindowInfo::default()
                 }],
                 ..wand_window::MockWindow::default()
             },
@@ -2425,6 +3547,7 @@ mod tests {
                     class: "notes".to_owned(),
                     pid: 4,
                     handle: "n1".to_owned(),
+                    ..wand_window::WindowInfo::default()
                 }],
                 active: Some("other".to_owned()),
                 ..wand_window::MockWindow::default()
@@ -2444,6 +3567,7 @@ mod tests {
                     class: "notes".to_owned(),
                     pid: 4,
                     handle: "n1".to_owned(),
+                    ..wand_window::WindowInfo::default()
                 }],
                 active: Some("other".to_owned()),
                 ..wand_window::MockWindow::default()
@@ -2463,6 +3587,7 @@ mod tests {
                     class: "notes".to_owned(),
                     pid: 4,
                     handle: "n1".to_owned(),
+                    ..wand_window::WindowInfo::default()
                 }],
                 ..wand_window::MockWindow::default()
             },
@@ -2484,6 +3609,7 @@ mod tests {
                     class: "notes".to_owned(),
                     pid: 4,
                     handle: "n1".to_owned(),
+                    ..wand_window::WindowInfo::default()
                 }],
                 ..wand_window::MockWindow::default()
             },
@@ -2659,8 +3785,11 @@ mod tests {
                 &mut desktop,
                 &mut browser,
                 &mut windows,
+                &mut wand_screen::MockScreen::default(),
+                &mut wand_a11y::MockA11y::default(),
                 &args,
                 &mut input,
+                "script.wand",
             ))
     }
 
@@ -2709,5 +3838,959 @@ mod tests {
         assert!(err.message.contains("end of input"), "{}", err.message);
         let err = run_io("input \"n:\" into $n\nrepeat $n\nend\n", &[], "abc\n").unwrap_err();
         assert!(err.message.contains("non-integer"), "{}", err.message);
+    }
+
+    #[test]
+    fn v11_reads_lists_try_and_shell_capture() {
+        let dir = std::env::temp_dir().join(format!("wand-v11-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let text = dir.join("note.txt");
+        std::fs::write(&text, "one\ntwo\n").unwrap();
+        let json = dir.join("data.json");
+        std::fs::write(&json, "{\"n\":1,\"f\":1.5}").unwrap();
+        let csv = dir.join("rows.csv");
+        std::fs::write(&csv, "name,qty\nAda,2\n").unwrap();
+        let source = format!(
+            "read.text \"{}\" into $text\nread.lines \"{}\" into $lines\nread.json \"{}\" into $data\nread.csv \"{}\" into $rows\nprint $text\nprint len($lines)\nprint $data.f\nprint $rows[0].name\n$items = [\"a\"]\nappend &$items \"b\"\n$seen = \"\"\nfor $item in $items\n  $seen = $seen + $item\n  append &$items \"c\"\nend\nprint $seen\nprint len($items)\ntry\n  assert false \"nope\"\nelse\n  print $error.message\n  print $error.file\nend\n",
+            text.display(),
+            text.display(),
+            json.display(),
+            csv.display()
+        );
+        let (outcome, _, _) = run(&source, Env::new(), false).unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec![
+                "one\ntwo\n".to_owned(),
+                "2".to_owned(),
+                "1.5".to_owned(),
+                "Ada".to_owned(),
+                "ab".to_owned(),
+                "4".to_owned(),
+                "nope".to_owned(),
+                "script.wand".to_owned(),
+            ]
+        );
+        let err = run(
+            "read.text \"/no/such/wand-file\" into $text\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+        let err = run("parse.json \"{\" into $data\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("invalid JSON"));
+        let mut env = Env::new();
+        env.insert("SHELL".to_owned(), "/bin/sh".to_owned());
+        let (outcome, _, _) = run(
+            "@shell\nprintf 'hi\\n'\n@endshell into $out\nprint $out\n@shell\nexit 7\n@endshell status=$code\nprint $code\n",
+            env.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["hi".to_owned(), "7".to_owned()]);
+        let err = run("@shell\nexit 7\n@endshell\n", env.clone(), false).unwrap_err();
+        assert!(err.message.contains("shell exited with status 7"));
+        let (outcome, _, _) = run(
+            "try\n  @shell\n  exit 3\n  @endshell\nelse\n  print $error.message\nend\n",
+            env,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.logs[0].contains("shell exited"));
+        let err = run(
+            "repeat 1\n  try\n    break\n  else\n    print \"caught\"\n  end\nend\nprint \"after\"\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(err.0.logs, vec!["after".to_owned()]);
+        let (outcome, _, _) = run(
+            "fn stop()\n  try\n    return 4\n  else\n    return 0\n  end\nend\nprint stop()\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["4".to_owned()]);
+        let (outcome, _, _) = run(
+            "try\n  exit 9\nelse\n  print \"caught\"\nend\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.code, 9);
+        assert!(outcome.logs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v11_browser_session_commands_record_mock_calls() {
+        let dir = std::env::temp_dir().join(format!("wand-upload-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("doc.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let source = format!(
+            "web.open\nweb.goto \"https://example.test\"\nweb.tabs into $tabs\nprint $tabs[0].title\nweb.tab 0\nweb.tab title=\"Mock\"\nweb.tab url=\"about\"\nweb.tab new \"https://example.test/2\"\nweb.tab close\nweb.frame \"#pay\"\nweb.frame main\nweb.dialog accept prompt=\"hi\"\nweb.upload \"#file\" \"{}\"\nweb.download into $path\nprint $path\n",
+            file.display()
+        );
+        let (outcome, _, browser) = run(&source, Env::new(), false).unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec!["Mock".to_owned(), "/tmp/wand-download".to_owned()]
+        );
+        assert!(
+            browser
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_browser::BrowserCall::Tabs))
+        );
+        assert!(browser.calls.iter().any(|call| matches!(call, wand_browser::BrowserCall::Frame { selector: Some(sel) } if sel == "#pay")));
+        assert!(browser.calls.iter().any(|call| matches!(call, wand_browser::BrowserCall::Dialog { accept: true, prompt: Some(text) } if text == "hi")));
+        assert!(browser.calls.iter().any(|call| matches!(call, wand_browser::BrowserCall::Upload { selector, .. } if selector == "#file")));
+        assert!(
+            browser
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_browser::BrowserCall::Download { .. }))
+        );
+        let err = run(
+            "web.open\nweb.upload \"#file\" \"/no/such/wand-upload\"\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+        let (outcome, _, _) = run(
+            "web.open\nweb.tabs into $tabs\nprint $tabs[0].title\nweb.download into $path\nprint $path\n",
+            Env::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec!["<dry-run>".to_owned(), "<dry-run>".to_owned()]
+        );
+        let err = run(
+            "web.open\nweb.goto \"https://example.test\"\nweb.tab 9\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no tab matching"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_window_maps_include_geometry_and_screen_placeholders() {
+        let (outcome, _, _) = run(
+            "win.find \"Editor\" into $w\nprint $w.x\nprint $w.focused\nscreen.shot \"shot.png\"\nscreen.pixel 1 2 into $color\nprint $color\nscreen.find \"btn.png\" into $hit\nprint $hit\n",
+            Env::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec![
+                "0".to_owned(),
+                "null".to_owned(),
+                "#000000".to_owned(),
+                "null".to_owned()
+            ]
+        );
+        assert!(
+            outcome
+                .trace
+                .iter()
+                .any(|line| line.contains("screen.shot"))
+        );
+    }
+
+    #[test]
+    fn mock_screen_finds_a_template_and_reports_a_miss() {
+        let dir = std::env::temp_dir().join(format!("wand-screen-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut hay = wand_screen::Frame {
+            width: 12,
+            height: 10,
+            rgb: vec![8; 12 * 10 * 3],
+            outputs: vec![wand_screen::OutputMap {
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 12,
+                logical_h: 10,
+                physical_x: 0,
+                physical_y: 0,
+                scale: 1.0,
+            }],
+        };
+        let needle = wand_screen::Frame {
+            width: 3,
+            height: 2,
+            rgb: [200, 10, 10].repeat(6),
+            outputs: vec![wand_screen::image_output()],
+        };
+        for y in 0..2 {
+            for x in 0..3 {
+                let dst = (((4 + y) * 12 + (5 + x)) * 3) as usize;
+                hay.rgb[dst..dst + 3].copy_from_slice(&[200, 10, 10]);
+            }
+        }
+        let template = dir.join("btn.png");
+        std::fs::write(&template, wand_screen::encode_png(&needle).unwrap()).unwrap();
+        let program = lower(
+            &parse(&format!(
+                "screen.find \"{}\" into $hit\nprint $hit.x\nprint $hit.y\nprint $hit.score\nscreen.pixel 0 0 into $color\nprint $color\n",
+                template.display()
+            ))
+            .expect("syntax"),
+        )
+        .expect("check");
+        let mut desktop = MockDesktop::default();
+        let mut browser = MockBrowser::default();
+        let mut windows = wand_window::MockWindow::default();
+        let mut screen = wand_screen::MockScreen::with_frame(hay);
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                "script",
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &mut screen,
+                &mut wand_a11y::MockA11y::default(),
+                &[],
+                &mut std::io::empty(),
+                "script.wand",
+            ))
+            .unwrap();
+        assert_eq!(outcome.logs[0], "5");
+        assert_eq!(outcome.logs[1], "4");
+        assert!(outcome.logs[2].parse::<i32>().unwrap() >= 900);
+        assert_eq!(outcome.logs[3], "#080808");
+        let miss = dir.join("miss.png");
+        let other = wand_screen::Frame {
+            width: 3,
+            height: 2,
+            rgb: [0, 255, 0].repeat(6),
+            outputs: vec![wand_screen::image_output()],
+        };
+        std::fs::write(&miss, wand_screen::encode_png(&other).unwrap()).unwrap();
+        let program = lower(
+            &parse(&format!(
+                "screen.find \"{}\" threshold=990 into $hit\nprint $hit\n",
+                miss.display()
+            ))
+            .expect("syntax"),
+        )
+        .expect("check");
+        let mut screen = wand_screen::MockScreen::with_frame(wand_screen::Frame {
+            width: 12,
+            height: 10,
+            rgb: vec![8; 12 * 10 * 3],
+            outputs: vec![wand_screen::OutputMap {
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 12,
+                logical_h: 10,
+                physical_x: 0,
+                physical_y: 0,
+                scale: 1.0,
+            }],
+        });
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                "script",
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &mut screen,
+                &mut wand_a11y::MockA11y::default(),
+                &[],
+                &mut std::io::empty(),
+                "script.wand",
+            ))
+            .unwrap();
+        assert_eq!(outcome.logs, vec!["null".to_owned()]);
+        let err = run(
+            "screen.find \"/no/such/wand-template.png\" into $hit\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placement_commands_record_mock_window_calls() {
+        let windows = wand_window::MockWindow {
+            windows: vec![wand_window::WindowInfo {
+                title: "Notes".to_owned(),
+                class: "notes".to_owned(),
+                pid: 3,
+                handle: "n1".to_owned(),
+                geometry: Some(wand_window::Rect {
+                    x: 1,
+                    y: 2,
+                    w: 3,
+                    h: 4,
+                }),
+                focused: Some(true),
+                ..wand_window::WindowInfo::default()
+            }],
+            ..wand_window::MockWindow::default()
+        };
+        let ran = run_all(
+            "win.find \"Notes\" into $w\nprint $w.x\nprint $w.w\nwin.move $w 10 20\nwin.resize $w 30 40\nwin.maximize $w\nwin.maximize $w off\nwin.workspace $w 2\n",
+            Env::new(),
+            false,
+            "",
+            windows,
+        )
+        .unwrap();
+        assert_eq!(ran.outcome.logs, vec!["1".to_owned(), "3".to_owned()]);
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Move { x: 10, y: 20 }))
+        );
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Resize { w: 30, h: 40 }))
+        );
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Maximize { on: true }))
+        );
+        assert!(
+            ran.windows
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_window::WindowCall::Maximize { on: false }))
+        );
+        assert!(ran.windows.calls.iter().any(|call| matches!(
+            call,
+            wand_window::WindowCall::Workspace { workspace } if workspace == "2"
+        )));
+    }
+
+    fn kate_tree() -> Vec<wand_a11y::A11yNode> {
+        let button = |name: &str, actions: Vec<String>| wand_a11y::A11yNode {
+            element: wand_a11y::A11yElement {
+                name: name.to_owned(),
+                role: "button".to_owned(),
+                app: "Kate".to_owned(),
+                x: 10,
+                y: 20,
+                w: 40,
+                h: 16,
+                enabled: true,
+                focused: false,
+                actions,
+                text: name.to_owned(),
+                bus_name: String::new(),
+                path: String::new(),
+            },
+            children: Vec::new(),
+        };
+        vec![wand_a11y::A11yNode {
+            element: wand_a11y::A11yElement {
+                name: "Kate".to_owned(),
+                role: "application".to_owned(),
+                app: "Kate".to_owned(),
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100,
+                enabled: true,
+                focused: true,
+                actions: Vec::new(),
+                text: "Kate".to_owned(),
+                bus_name: String::new(),
+                path: String::new(),
+            },
+            children: vec![
+                button("Save", vec!["click".to_owned()]),
+                button("Save As", vec!["click".to_owned()]),
+                button("Canvas", Vec::new()),
+            ],
+        }]
+    }
+
+    fn run_ui(
+        source: &str,
+        dry_run: bool,
+        mut a11y: wand_a11y::MockA11y,
+    ) -> Result<(Outcome, MockDesktop, wand_a11y::MockA11y), RuntimeError> {
+        let program = lower(&parse(source).expect("syntax")).expect("check");
+        let mut desktop = MockDesktop::default();
+        let mut browser = MockBrowser::default();
+        let mut windows = wand_window::MockWindow::default();
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                source,
+                &program,
+                &Env::new(),
+                dry_run,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &mut wand_screen::MockScreen::default(),
+                &mut a11y,
+                &[],
+                &mut std::io::empty(),
+                "script.wand",
+            ))?;
+        Ok((outcome, desktop, a11y))
+    }
+
+    #[test]
+    fn ui_commands_use_the_recorded_tree() {
+        let (outcome, desktop, a11y) = run_ui(
+            "ui.find \"Save\" role=button app=\"Kate\" exact into $el\nprint $el.name\nprint $el.cx\nui.exists \"Print\" into $ok\nprint $ok\nui.read \"Save\" exact into $text\nprint $text\nui.list app=\"Kate\" into $els\nprint len($els)\nui.click \"Save\" exact\nui.click \"Canvas\" exact\nui.type \"Save\" \"hello\" exact\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap();
+        assert_eq!(outcome.logs[0], "Save");
+        assert_eq!(outcome.logs[1], "30");
+        assert_eq!(outcome.logs[2], "false");
+        assert_eq!(outcome.logs[3], "Save");
+        assert_eq!(outcome.logs[4], "4");
+        assert_eq!(a11y.clicks, vec!["Save".to_owned(), "Canvas".to_owned()]);
+        assert_eq!(a11y.typed, vec![("Save".to_owned(), "hello".to_owned())]);
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Move { x: 30, y: 28, .. }))
+        );
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Click { .. }))
+        );
+    }
+
+    #[test]
+    fn ui_click_map_and_type_fallback_and_misses() {
+        let (outcome, _, _) = run_ui(
+            "ui.find \"Save\" exact into $el\nui.click $el\nprint $el.role\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["button".to_owned()]);
+
+        let mut a11y = wand_a11y::MockA11y::with_tree(kate_tree());
+        a11y.editable = false;
+        let (_, desktop, typed) =
+            run_ui("ui.type \"Save\" \"hello\" exact\n", false, a11y).unwrap();
+        assert_eq!(typed.typed, vec![("Save".to_owned(), "hello".to_owned())]);
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Hotkey { .. }))
+        );
+        assert!(desktop.calls.iter().any(|call| matches!(
+            call,
+            wand_desktop::DesktopCall::Type { text, .. } if text == "hello"
+        )));
+
+        let err = run_ui(
+            "ui.find \"Print\" into $el\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Print"));
+
+        let err = run_ui(
+            "ui.wait \"Print\" timeout=0s into $el\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("timed out waiting for Print"));
+
+        let err = run_ui(
+            "ui.click \"Save\" exact via=action\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        );
+        assert!(err.is_ok());
+        let err = run_ui(
+            "ui.click \"Canvas\" exact via=action\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no click action"));
+
+        let err = run_ui(
+            "ui.find \"Save\" index=-1 into $el\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("index must not be negative"));
+    }
+
+    #[test]
+    fn ui_dry_run_stores_placeholders() {
+        let (outcome, desktop, a11y) = run_ui(
+            "ui.find \"Save\" into $el\nprint $el.name\nui.exists \"Save\" into $ok\nprint $ok\nui.wait \"Save\" into $el\nui.read \"Save\" into $text\nprint $text\nui.list into $els\nprint len($els)\nui.click \"Save\"\nui.type \"Save\" \"hello\"\n",
+            true,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.logs,
+            vec![
+                "Save".to_owned(),
+                "true".to_owned(),
+                "Save".to_owned(),
+                "0".to_owned()
+            ]
+        );
+        assert!(desktop.calls.is_empty());
+        assert!(a11y.clicks.is_empty());
+        assert!(a11y.typed.is_empty());
+    }
+
+    fn run_browser(
+        source: &str,
+        mut browser: MockBrowser,
+    ) -> Result<(Outcome, MockBrowser), RuntimeError> {
+        let program = lower(&parse(source).expect("syntax")).expect("check");
+        let mut desktop = MockDesktop::default();
+        let mut windows = wand_window::MockWindow::default();
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                source,
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &mut wand_screen::MockScreen::default(),
+                &mut wand_a11y::MockA11y::default(),
+                &[],
+                &mut std::io::empty(),
+                "script.wand",
+            ))?;
+        Ok((outcome, browser))
+    }
+
+    fn run_screen(
+        source: &str,
+        mut screen: wand_screen::MockScreen,
+    ) -> Result<Outcome, RuntimeError> {
+        let program = lower(&parse(source).expect("syntax")).expect("check");
+        let mut desktop = MockDesktop::default();
+        let mut browser = MockBrowser::default();
+        let mut windows = wand_window::MockWindow::default();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(execute(
+                source,
+                &program,
+                &Env::new(),
+                false,
+                &mut desktop,
+                &mut browser,
+                &mut windows,
+                &mut screen,
+                &mut wand_a11y::MockA11y::default(),
+                &[],
+                &mut std::io::empty(),
+                "script.wand",
+            ))
+    }
+
+    #[test]
+    fn v11_sad_paths_fail_with_named_errors() {
+        let dir = std::env::temp_dir().join(format!("wand-v11-sad-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        let err = run(
+            &format!("read.text \"{}\" into $text\n", bad.display()),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("not valid UTF-8"), "{}", err.message);
+
+        let err = run(
+            "read.json \"/no/such/wand.json\" into $data\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+        let err = run(
+            "read.csv \"/no/such/wand.csv\" into $rows\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+        let err = run(
+            "read.lines \"/no/such/wand.txt\" into $lines\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+
+        let json = dir.join("float.json");
+        std::fs::write(&json, "1.5").unwrap();
+        let err = run(
+            &format!("read.json \"{}\" floats=error into $n\n", json.display()),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("float"), "{}", err.message);
+        let err = run(
+            "parse.json \"1.5\" floats=error into $n\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("float"), "{}", err.message);
+
+        let extra = dir.join("extra.csv");
+        std::fs::write(&extra, "name,qty\nAda,2,extra\n").unwrap();
+        let err = run(
+            &format!("read.csv \"{}\" into $rows\n", extra.display()),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("extra fields"), "{}", err.message);
+        let quote = dir.join("quote.csv");
+        std::fs::write(&quote, "name\n\"Ada\n").unwrap();
+        let err = run(
+            &format!("read.csv \"{}\" into $rows\n", quote.display()),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("unclosed quote"), "{}", err.message);
+
+        let err = run(
+            "read.text \"/no/such/wand-file\" into $text\n",
+            Env::new(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot read"));
+
+        let err = run_io(" $x = $param[0]\nappend &$x 1\n", &["no"], "").unwrap_err();
+        assert!(
+            err.message.contains("append needs a list"),
+            "{}",
+            err.message
+        );
+        let err = run_io(" $x = $param[0]\nfor $item in $x\nend\n", &["no"], "").unwrap_err();
+        assert!(err.message.contains("for needs a list"), "{}", err.message);
+        let err = run_io(
+            " $x = $param[0]\nfor $key, $value in $x\nend\n",
+            &["no"],
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("for needs a list or a map"),
+            "{}",
+            err.message
+        );
+
+        let (outcome, _, _) = run(
+            "win.exists \"Missing\" into $ok\nprint $ok\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["false".to_owned()]);
+        let (outcome, _, _) = run(
+            "win.exists \"Notes\" into $ok\nprint $ok\n",
+            Env::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["true".to_owned()]);
+
+        let mut browser = MockBrowser {
+            exists_value: false,
+            ..MockBrowser::default()
+        };
+        let (outcome, _) = run_browser(
+            "web.open\nweb.goto \"https://example.test\"\nweb.exists \"#gone\" into $ok\nprint $ok\n",
+            browser,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["false".to_owned()]);
+        let err = run("web.exists \"#gone\" into $ok\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("no page is open"), "{}", err.message);
+        let err = run("web.frame \"#pay\"\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("no page is open"), "{}", err.message);
+        let err = run("web.download into $path\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("no page is open"), "{}", err.message);
+        let err = run("web.dialog dismiss\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("no page is open"), "{}", err.message);
+        let err = run("web.eval \"1\" json into $n\n", Env::new(), false).unwrap_err();
+        assert!(err.message.contains("no page is open"), "{}", err.message);
+
+        browser = MockBrowser {
+            frame_error: Some("frame is cross-origin".to_owned()),
+            ..MockBrowser::default()
+        };
+        let err = run_browser(
+            "web.open\nweb.goto \"https://example.test\"\nweb.frame \"#pay\"\n",
+            browser,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("frame is cross-origin"),
+            "{}",
+            err.message
+        );
+        browser = MockBrowser {
+            download_error: Some("download timed out".to_owned()),
+            ..MockBrowser::default()
+        };
+        let err = run_browser(
+            "web.open\nweb.goto \"https://example.test\"\nweb.download into $path\n",
+            browser,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("download timed out"),
+            "{}",
+            err.message
+        );
+        browser = MockBrowser {
+            eval_json: serde_json::json!({"n": 1, "f": 1.5}),
+            ..MockBrowser::default()
+        };
+        let (outcome, browser) = run_browser(
+            "web.open\nweb.goto \"https://example.test\"\nweb.eval \"x\" json into $data\nprint $data.n\nprint $data.f\nweb.dialog dismiss\n",
+            browser,
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["1".to_owned(), "1.5".to_owned()]);
+        assert!(browser.calls.iter().any(|call| matches!(
+            call,
+            wand_browser::BrowserCall::Dialog {
+                accept: false,
+                prompt: None
+            }
+        )));
+        let err = run(
+            "web.open\nweb.goto \"https://example.test\"\nweb.tab title=\"Nope\"\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no tab matching"), "{}", err.message);
+
+        let err = run("screen.pixel 99 99 into $color\n", Env::new(), false).unwrap_err();
+        assert!(
+            err.message.contains("outside the screen"),
+            "{}",
+            err.message
+        );
+        let blocked = dir.join("shot-dir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let err = run(
+            &format!("screen.shot \"{}\"\n", blocked.display()),
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot write"), "{}", err.message);
+        let err = run(
+            "screen.shot \"out.png\" region=\"99,99,1,1\"\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("region is outside the screen"),
+            "{}",
+            err.message
+        );
+        let err = run(
+            "screen.shot \"out.png\" region=\"0,0,0,1\"\n",
+            Env::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("region expects"), "{}", err.message);
+
+        let needle = wand_screen::Frame {
+            width: 1,
+            height: 1,
+            rgb: vec![1, 2, 3],
+            outputs: vec![wand_screen::image_output()],
+        };
+        let template = dir.join("dot.png");
+        std::fs::write(&template, wand_screen::encode_png(&needle).unwrap()).unwrap();
+        let huge = wand_screen::Frame {
+            width: 200_000,
+            height: 200_000,
+            rgb: Vec::new(),
+            outputs: vec![wand_screen::OutputMap {
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 200_000,
+                logical_h: 200_000,
+                physical_x: 0,
+                physical_y: 0,
+                scale: 1.0,
+            }],
+        };
+        let err = run_screen(
+            &format!("screen.find \"{}\" into $hit\n", template.display()),
+            wand_screen::MockScreen::with_frame(huge),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("search area too large"),
+            "{}",
+            err.message
+        );
+
+        let err = run_all(
+            "win.move \"Missing\" 1 2\n",
+            Env::new(),
+            false,
+            "",
+            wand_window::MockWindow::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("no window to control"),
+            "{}",
+            err.message
+        );
+        let windows = wand_window::MockWindow {
+            windows: vec![wand_window::WindowInfo {
+                title: "Notes".to_owned(),
+                class: "notes".to_owned(),
+                pid: 3,
+                handle: "n1".to_owned(),
+                ..wand_window::WindowInfo::default()
+            }],
+            placement_error: Some("window is tiled; float it first".to_owned()),
+            ..wand_window::MockWindow::default()
+        };
+        let err = run_all("win.move \"Notes\" 1 2\n", Env::new(), false, "", windows).unwrap_err();
+        assert!(
+            err.message.contains("window is tiled; float it first"),
+            "{}",
+            err.message
+        );
+
+        let (outcome, _, _) = run_ui(
+            "ui.exists \"Save\" exact into $ok\nprint $ok\nui.exists \"Print\" into $gone\nprint $gone\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap();
+        assert_eq!(outcome.logs, vec!["true".to_owned(), "false".to_owned()]);
+        let err = run_ui(
+            "ui.read \"Print\" into $text\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Print"));
+        let err = run_ui(
+            "ui.type \"Print\" \"hello\"\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Print"));
+        let err = run_ui(
+            "ui.click \"Print\"\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Print"));
+        let err = run_ui(
+            "ui.find \"Save\" index=9 into $el\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Save"));
+        let err = run_ui(
+            "ui.find \"Save\" role=label into $el\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no element matching Save"));
+        let (_, desktop, a11y) = run_ui(
+            "ui.click \"Save\" exact via=mouse\n",
+            false,
+            wand_a11y::MockA11y::with_tree(kate_tree()),
+        )
+        .unwrap();
+        assert_eq!(a11y.clicks, vec!["Save".to_owned()]);
+        assert!(
+            desktop
+                .calls
+                .iter()
+                .any(|call| matches!(call, wand_desktop::DesktopCall::Click { .. }))
+        );
+
+        let (outcome, _, _) = run(
+            "try\n  parse.json \"{\" into $data\nelse\n  print $error.message\nend\n",
+            Env::new(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            outcome.logs[0].contains("invalid JSON"),
+            "{:?}",
+            outcome.logs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

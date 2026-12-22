@@ -26,7 +26,10 @@ pub fn assemble(lines: Vec<AnnotatedLine>) -> Result<Vec<Stmt>, SyntaxError> {
     let (stmts, stop) = assemble_until(&lines, &mut index, false)?;
     match stop {
         Stop::Eof => Ok(stmts),
-        Stop::Else { .. } => Err(SyntaxError::new(span_at(&lines, index), "else without if")),
+        Stop::Else { .. } => Err(SyntaxError::new(
+            span_at(&lines, index),
+            "else without if or try",
+        )),
         Stop::End { .. } => Err(SyntaxError::new(
             span_at(&lines, index),
             "end without a block",
@@ -46,7 +49,10 @@ fn assemble_until(
         match &line.line.kind {
             LineKind::Else => {
                 if !in_block {
-                    return Err(SyntaxError::new(line.line.span.clone(), "else without if"));
+                    return Err(SyntaxError::new(
+                        line.line.span.clone(),
+                        "else without if or try",
+                    ));
                 }
                 let stop = Stop::Else {
                     leading: line.leading.clone(),
@@ -131,6 +137,76 @@ fn assemble_until(
                         count,
                         index: name,
                         body,
+                        end_leading,
+                        end_trailing,
+                    },
+                });
+            }
+            LineKind::For {
+                first,
+                second,
+                iterable,
+            } => {
+                let span = line.line.span.clone();
+                let leading = line.leading.clone();
+                let trailing = line.trailing.clone();
+                let first = first.clone();
+                let second = second.clone();
+                let iterable = iterable.clone();
+                *index += 1;
+                let (body, stop) = assemble_until(lines, index, true)?;
+                let (end_leading, end_trailing) = end_of("for", &span, stop)?;
+                stmts.push(Stmt {
+                    span,
+                    leading,
+                    trailing,
+                    kind: StmtKind::For {
+                        first,
+                        second,
+                        iterable,
+                        body,
+                        end_leading,
+                        end_trailing,
+                    },
+                });
+            }
+            LineKind::Try => {
+                let span = line.line.span.clone();
+                let leading = line.leading.clone();
+                let trailing = line.trailing.clone();
+                *index += 1;
+                let (body, stop) = assemble_until(lines, index, true)?;
+                let (else_body, else_leading, else_trailing, end_leading, end_trailing) = match stop
+                {
+                    Stop::Else { leading, trailing } => {
+                        let (else_body, stop) = assemble_until(lines, index, true)?;
+                        match stop {
+                            Stop::End {
+                                leading: end_leading,
+                                trailing: end_trailing,
+                            } => (else_body, leading, trailing, end_leading, end_trailing),
+                            Stop::Else { .. } => {
+                                return Err(SyntaxError::new(span, "try has two else branches"));
+                            }
+                            Stop::Eof => {
+                                return Err(SyntaxError::new(span, "unclosed try"));
+                            }
+                        }
+                    }
+                    Stop::End { .. } => {
+                        return Err(SyntaxError::new(span, "try needs else"));
+                    }
+                    Stop::Eof => return Err(SyntaxError::new(span, "unclosed try")),
+                };
+                stmts.push(Stmt {
+                    span,
+                    leading,
+                    trailing,
+                    kind: StmtKind::Try {
+                        body,
+                        else_body,
+                        else_leading,
+                        else_trailing,
                         end_leading,
                         end_trailing,
                     },

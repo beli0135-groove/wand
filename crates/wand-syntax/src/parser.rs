@@ -31,23 +31,28 @@ where
             match shell_mark(body) {
                 Some(ShellMark::Close { trailing }) => {
                     if let Some(open) = shell.take() {
-                        match parse_shell_lines(
-                            source,
-                            strip_shared_indent(open.lines),
-                            &expression,
-                        ) {
-                            Ok(shell_lines) => lines.push(AnnotatedLine {
-                                line: shape::Line {
-                                    span: open.start..offset + body.len(),
-                                    kind: shape::LineKind::Stmt(crate::StmtKind::Shell {
-                                        lines: shell_lines,
-                                        end_trailing: trailing,
-                                    }),
-                                },
-                                leading: open.leading,
-                                trailing: open.trailing,
-                            }),
-                            Err(mut line_errors) => errors.append(&mut line_errors),
+                        match parse_shell_close(body, offset, &expression) {
+                            Ok((into, status)) => match parse_shell_lines(
+                                source,
+                                strip_shared_indent(open.lines),
+                                &expression,
+                            ) {
+                                Ok(shell_lines) => lines.push(AnnotatedLine {
+                                    line: shape::Line {
+                                        span: open.start..offset + body.len(),
+                                        kind: shape::LineKind::Stmt(crate::StmtKind::Shell {
+                                            lines: shell_lines,
+                                            into,
+                                            status,
+                                            end_trailing: trailing,
+                                        }),
+                                    },
+                                    leading: open.leading,
+                                    trailing: open.trailing,
+                                }),
+                                Err(mut line_errors) => errors.append(&mut line_errors),
+                            },
+                            Err(err) => errors.push(err),
                         }
                     }
                 }
@@ -166,14 +171,60 @@ fn shell_mark(body: &str) -> Option<ShellMark> {
             Some(ShellMark::Bad)
         }
     } else if keyword.eq_ignore_ascii_case("@endshell") {
-        if trimmed.eq_ignore_ascii_case("@endshell") {
-            Some(ShellMark::Close { trailing })
-        } else {
-            Some(ShellMark::Bad)
-        }
+        Some(ShellMark::Close { trailing })
     } else {
         None
     }
+}
+
+fn parse_shell_close<'src, E>(
+    body: &'src str,
+    offset: usize,
+    expression: &E,
+) -> Result<(Option<String>, Option<String>), SyntaxError>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let (code, _) = split_comment(body);
+    let trimmed = code.trim();
+    let rest = trimmed.get("@endshell".len()..).unwrap_or("").trim();
+    if rest.is_empty() {
+        return Ok((None, None));
+    }
+    let parser = shell_close_items(expression.clone());
+    match parser.parse(rest).into_result() {
+        Ok((into, status)) => Ok((into, status)),
+        Err(_) => Err(SyntaxError::new(
+            offset..offset + body.len(),
+            "shell takes no arguments",
+        )),
+    }
+}
+
+fn shell_close_items<'src, E>(
+    _expression: E,
+) -> impl Parser<'src, &'src str, (Option<String>, Option<String>), Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().at_least(1).ignored();
+    let into = just("into")
+        .ignore_then(ws)
+        .ignore_then(just('$'))
+        .ignore_then(text::ascii::ident())
+        .map(|name: &str| canon(name));
+    let status = text::ascii::ident()
+        .filter(|name: &&str| name.eq_ignore_ascii_case("status"))
+        .ignore_then(just('='))
+        .ignore_then(just('$'))
+        .ignore_then(text::ascii::ident())
+        .map(|name: &str| canon(name));
+    choice((
+        into.then(ws.ignore_then(status).or_not())
+            .map(|(into, status)| (Some(into), status)),
+        status.map(|status| (None, Some(status))),
+    ))
+    .then_ignore(end())
 }
 
 fn strip_shared_indent(lines: Vec<(usize, String)>) -> Vec<(usize, String)> {
@@ -350,6 +401,7 @@ fn line_parser<'src>() -> impl Parser<'src, &'src str, RawLine, Err<'src>> {
         fn_header(expression.clone()),
         local_line(expression.clone()),
         call_line(expression.clone()),
+        for_line(expression.clone()),
         command(expression),
     ))
     .padded_by(ws)
@@ -515,10 +567,76 @@ where
     choice((
         option_item(expression.clone()),
         duration_item(),
+        ref_item(),
         expr_item(expression),
         combo_item(),
         word_item(),
     ))
+}
+
+fn ref_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
+    just('&')
+        .ignore_then(just('$'))
+        .ignore_then(text::ascii::ident())
+        .map_with(|name: &str, extra| shape::Item {
+            span: span_range(extra),
+            kind: shape::ItemKind::Ref(canon(name)),
+        })
+}
+
+fn for_line<'src, E>(expression: E) -> impl Parser<'src, &'src str, RawLine, Err<'src>>
+where
+    E: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    let gap = one_of(" \t").repeated().at_least(1).ignored();
+    let var = just('$')
+        .ignore_then(text::ascii::ident())
+        .map(|name: &str| canon(name));
+    ci_word("for")
+        .ignore_then(gap)
+        .ignore_then(var)
+        .then(
+            ws.ignore_then(just(','))
+                .ignore_then(ws)
+                .ignore_then(var)
+                .or_not(),
+        )
+        .then_ignore(gap)
+        .then_ignore(ci_word("in"))
+        .then_ignore(gap)
+        .then(expression)
+        .map_with(|((first, second), iterable), extra| {
+            let mut items = vec![shape::Item {
+                span: span_range(extra),
+                kind: shape::ItemKind::Expr(Expr::Var {
+                    span: span_range(extra),
+                    name: first,
+                }),
+            }];
+            if let Some(second) = second {
+                items.push(shape::Item {
+                    span: span_range(extra),
+                    kind: shape::ItemKind::Expr(Expr::Var {
+                        span: span_range(extra),
+                        name: second,
+                    }),
+                });
+            }
+            items.push(shape::Item {
+                span: span_range(extra),
+                kind: shape::ItemKind::Word("in".to_owned()),
+            });
+            items.push(shape::Item {
+                span: iterable.span(),
+                kind: shape::ItemKind::Expr(iterable),
+            });
+            RawLine::Command {
+                span: span_range(extra),
+                path: "for".to_owned(),
+                items,
+            }
+        })
 }
 
 fn duration_item<'src>() -> impl Parser<'src, &'src str, shape::Item, Err<'src>> {
@@ -553,9 +671,31 @@ where
 {
     choice((
         duration().map(shape::OptVal::Dur),
+        region_word().map(shape::OptVal::Word),
+        decimal_word().map(shape::OptVal::Word),
         expression.map(shape::OptVal::Expr),
         text::ascii::ident().map(|word: &str| shape::OptVal::Word(word.to_owned())),
     ))
+}
+
+fn decimal_word<'src>() -> impl Parser<'src, &'src str, String, Err<'src>> {
+    text::int(10)
+        .then(just('.'))
+        .then(text::digits(10))
+        .to_slice()
+        .map(|text: &str| text.to_owned())
+}
+
+fn region_word<'src>() -> impl Parser<'src, &'src str, String, Err<'src>> {
+    text::int(10)
+        .then(just(','))
+        .then(text::int(10))
+        .then(just(','))
+        .then(text::int(10))
+        .then(just(','))
+        .then(text::int(10))
+        .to_slice()
+        .map(|text: &str| text.to_owned())
 }
 
 fn expr_item<'src, E>(expression: E) -> impl Parser<'src, &'src str, shape::Item, Err<'src>>
@@ -608,6 +748,7 @@ fn expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
             map_expr(expr.clone()),
             string_expr(expr.clone()),
             now_expr(),
+            builtin_expr(expr.clone()),
             call_expr(expr.clone()),
             env_expr(),
             var_expr(),
@@ -789,6 +930,22 @@ fn now_expr<'src>() -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone {
         .then_ignore(just(')'))
         .map_with(|_, extra| Expr::Now {
             span: span_range(extra),
+        })
+}
+
+fn builtin_expr<'src, P>(expr: P) -> impl Parser<'src, &'src str, Expr, Err<'src>> + Clone
+where
+    P: Parser<'src, &'src str, Expr, Err<'src>> + Clone,
+{
+    let ws = one_of(" \t").repeated().ignored();
+    text::ascii::ident()
+        .filter(|name: &&str| shape::is_builtin_fn(&canon(name)))
+        .then_ignore(ws)
+        .then(arg_list(expr))
+        .map_with(|(name, args): (&str, Vec<Expr>), extra| Expr::Builtin {
+            span: span_range(extra),
+            name: canon(name),
+            args,
         })
 }
 
@@ -1091,6 +1248,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_v11_language_forms() {
+        parse("read.text \"a.txt\" into $text\nread.lines \"a.txt\" into $lines\nread.json \"a.json\" into $data\nread.csv \"a.csv\" into $rows header=false delimiter=\";\"\nparse.json $text into $data floats=error\n").unwrap();
+        parse("@shell\necho hi\n@endshell into $out status=$code\n").unwrap();
+        parse("$n = len($items)\n$s = trim($name)\n").unwrap();
+        parse("append &$items 1\nfor $item in $items\nprint $item\nend\nfor $i, $item in $items\nend\nfor $k, $v in $map\nend\n").unwrap();
+        parse("try\nassert false\nelse\nprint $error.message\nend\n").unwrap();
+        parse("win.exists \"Save\" into $ok\nweb.exists \"#popup\" timeout=0s into $ok\n").unwrap();
+        parse("web.eval \"1\" json into $n\n").unwrap();
+        parse("web.tabs into $tabs\nweb.tab 1\nweb.tab title=\"Inbox\"\nweb.tab url=\"mail.\"\nweb.tab new \"https://example.test\"\nweb.tab close\nweb.frame \"#pay\"\nweb.frame main\nweb.dialog accept\nweb.dialog dismiss\nweb.dialog accept prompt=\"hi\"\nweb.upload \"input[type=file]\" \"/tmp/a.pdf\"\nweb.download into $path\nweb.download dir=\"/tmp/dl\" timeout=60s into $path\n").unwrap();
+        parse("win.move \"Notes\" 10 20\nwin.resize $win 800 600\nwin.maximize \"Notes\"\nwin.maximize \"Notes\" off\nwin.workspace \"Notes\" 2\n").unwrap();
+        parse("screen.shot \"shot.png\"\nscreen.shot \"part.png\" region=100,100,800,600\nscreen.pixel 640 480 into $color\nscreen.find \"btn.png\" into $hit\nscreen.find \"btn.png\" region=0,0,1920,1080 threshold=0.95 timeout=5s into $hit\nscreen.find \"btn.png\" threshold=950 exact into $hit\n").unwrap();
+        parse("ui.find \"Save\" role=button app=\"Kate\" into $el\nui.exists \"Save\" role=button into $ok\nui.wait \"Save\" role=button timeout=10s into $el\nui.click \"Save\" role=button app=\"Kate\"\nui.click $el\nui.click \"Save\" via=mouse\nui.type \"Search\" \"hello\" role=text app=\"Firefox\"\nui.read \"Status\" role=label into $text\nui.list app=\"Kate\" into $els\nui.find \"Save\" exact index=1 into $el\n").unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_ui_commands() {
+        assert!(first_error("ui.find \"Save\"\n").contains("into"));
+        assert!(first_error("ui.exists \"Save\"\n").contains("into"));
+        assert!(first_error("ui.wait \"Save\"\n").contains("into"));
+        assert!(
+            first_error("ui.click\n").contains("missing")
+                || first_error("ui.click\n").contains("target")
+        );
+        assert!(
+            first_error("ui.type \"Search\"\n").contains("missing")
+                || first_error("ui.type \"Search\"\n").contains("text")
+        );
+        assert!(first_error("ui.read \"Status\"\n").contains("into"));
+        assert!(first_error("ui.list\n").contains("into"));
+        assert!(first_error("ui.click \"Save\" via=keyboard\n").contains("via"));
+        assert!(first_error("ui.find \"Save\" nope=1 into $el\n").contains("unknown option"));
+    }
+
+    #[test]
+    fn rejects_bad_window_and_screen_commands() {
+        assert!(first_error("win.move \"Notes\"\n").contains("missing"));
+        assert!(first_error("win.resize \"Notes\" 10\n").contains("missing"));
+        assert!(first_error("screen.shot\n").contains("path"));
+        assert!(first_error("screen.pixel 1\n").contains("missing"));
+        assert!(first_error("screen.find \"btn.png\"\n").contains("into"));
+        assert!(
+            first_error("screen.find \"btn.png\" threshold=1.5 into $hit\n").contains("threshold")
+        );
+        assert!(parse("screen.shot \"a.png\" region=1,2,3\n").is_err());
+        assert!(first_error("screen.shot \"a.png\" region=\"1,2,3\"\n").contains("region"));
+    }
+
+    #[test]
+    fn rejects_bad_browser_session_commands() {
+        assert!(first_error("web.tabs\n").contains("into"));
+        assert!(first_error("web.tab\n").contains("web.tab expects"));
+        assert!(first_error("web.dialog\n").contains("accept or dismiss"));
+        assert!(first_error("web.upload \"#file\"\n").contains("file path"));
+        assert!(first_error("web.download\n").contains("into"));
+        assert!(first_error("web.frame\n").contains("selector"));
+    }
+
+    #[test]
     fn rejects_empty_env_name() {
         let message = first_error("$name = $env.\n");
         assert!(
@@ -1199,6 +1414,40 @@ web.close
             ("fn greet()\n", "unclosed fn"),
             ("$n = \"hi {{$name\"\n", "}"),
             ("$n = \"hi\n", "\""),
+            ("append $items 1\n", "append expects &$variable"),
+            ("try\nprint 1\nend\n", "try needs else"),
+            ("for item in $list\nend\n", "for"),
+            (
+                "@shell\necho hi\n@endshell foo\n",
+                "shell takes no arguments",
+            ),
+            ("read.text\n", "missing"),
+            ("read.text \"a.txt\"\n", "into"),
+            ("read.lines \"a.txt\"\n", "into"),
+            ("read.json \"a.json\"\n", "into"),
+            ("read.csv \"a.csv\"\n", "into"),
+            ("parse.json \"{}\"\n", "into"),
+            ("read.text \"a.txt\" floats=error into $text\n", "floats="),
+            ("web.eval \"1\" json\n", "into"),
+            ("win.exists \"Save\"\n", "into"),
+            ("web.exists \"#x\"\n", "into"),
+            ("try\nprint 1\n", "unclosed try"),
+            (
+                "try\nprint 1\nelse\nprint 2\nelse\nprint 3\nend\n",
+                "two else",
+            ),
+            (
+                "@shell\necho hi\n@endshell status=code\n",
+                "shell takes no arguments",
+            ),
+            (
+                "@shell\necho hi\n@endshell into out\n",
+                "shell takes no arguments",
+            ),
+            ("for $item in $list\n", "unclosed for"),
+            ("win.maximize\n", "missing"),
+            ("win.workspace \"Notes\"\n", "missing"),
+            ("ui.wait \"Save\" timeout=nope into $el\n", "timeout"),
         ];
         for (source, needle) in cases {
             let message = first_error(source);

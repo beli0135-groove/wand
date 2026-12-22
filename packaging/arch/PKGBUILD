@@ -2,7 +2,7 @@
 # The release binary and LICENSE are placed next to this file by
 # packaging/build-release.sh. makepkg only archives them.
 pkgname=wand
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Scripting language for Linux desktop and browser automation'
 arch=('x86_64')

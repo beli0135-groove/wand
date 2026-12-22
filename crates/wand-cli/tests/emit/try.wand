@@ -1,0 +1,8 @@
+try
+  assert false "nope"
+else
+  print $error.message
+  print $error.line
+end
+win.exists "Save" into $ok
+print $ok

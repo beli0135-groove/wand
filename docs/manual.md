@@ -2,7 +2,7 @@
 
 Wand is a scripting language for Linux desktop and browser automation. A script is a text file of commands. `wand` checks it, runs it, or rewrites it into a canonical layout.
 
-A script can branch, repeat, do integer arithmetic, read the environment, write files, drive Chromium, move the pointer, type on the keyboard, and find or activate windows. Logs go to standard error. The process exit code is the script's `exit` code, or `0` when the script finishes without one.
+A script can branch, repeat, do integer arithmetic, read the environment, read and write files, catch a failed command with `try`, drive Chromium, move the pointer, type on the keyboard, find or place windows, match pixels on the screen, and select native controls through `ui.*`. Logs go to standard error. The process exit code is the script's `exit` code, or `0` when the script finishes without one.
 
 ```sh
 wand check hello.wand
@@ -28,6 +28,7 @@ wand doctor
 - [General usage](#general-usage)
 - [The language](#the-language)
   - [Values](#values)
+  - [Built-in functions](#built-in-functions)
   - [Operators](#operators)
   - [Durations](#durations)
   - [Control](#control)
@@ -38,43 +39,78 @@ wand doctor
   - [input](#input)
   - [log](#log)
   - [exit](#exit)
-  - [web.open](#web-open)
-  - [web.close](#web-close)
-  - [web.goto](#web-goto)
-  - [web.click](#web-click)
-  - [web.fill](#web-fill)
-  - [web.wait_for](#web-wait-for)
-  - [web.read](#web-read)
-  - [web.select](#web-select)
-  - [web.type](#web-type)
-  - [web.press](#web-press)
-  - [web.screenshot](#web-screenshot)
-  - [web.eval](#web-eval)
-  - [web.move](#web-move)
-  - [web.bring_to_front](#web-bring-to-front)
-  - [mouse.move](#mouse-move)
-  - [mouse.drag](#mouse-drag)
-  - [mouse.scroll](#mouse-scroll)
-  - [mouse.click](#mouse-click)
-  - [mouse.double_click](#mouse-double-click)
-  - [mouse.right_click](#mouse-right-click)
-  - [mouse.down](#mouse-down)
-  - [mouse.up](#mouse-up)
-  - [@shell](#shell)
-  - [kb.type](#kb-type)
-  - [kb.key](#kb-key)
-  - [kb.hotkey](#kb-hotkey)
-  - [save.text](#save-text)
-  - [save.csv](#save-csv)
-  - [save.json](#save-json)
-  - [win.find](#win-find)
-  - [win.activate](#win-activate)
-  - [win.wait](#win-wait)
-  - [win.active](#win-active)
-  - [win.list](#win-list)
-  - [win.close](#win-close)
-  - [win.minimize](#win-minimize)
-  - [win.guard](#win-guard)
+  - [Files](#files)
+    - [read.text](#read-text)
+    - [read.lines](#read-lines)
+    - [read.json](#read-json)
+    - [read.csv](#read-csv)
+    - [parse.json](#parse-json)
+    - [save.text](#save-text)
+    - [save.csv](#save-csv)
+    - [save.json](#save-json)
+  - [Shell](#shell)
+  - [Lists](#lists)
+    - [append](#append)
+  - [Browser](#browser)
+    - [web.open](#web-open)
+    - [web.close](#web-close)
+    - [web.goto](#web-goto)
+    - [web.click](#web-click)
+    - [web.fill](#web-fill)
+    - [web.wait_for](#web-wait-for)
+    - [web.exists](#web-exists)
+    - [web.read](#web-read)
+    - [web.select](#web-select)
+    - [web.type](#web-type)
+    - [web.press](#web-press)
+    - [web.screenshot](#web-screenshot)
+    - [web.eval](#web-eval)
+    - [web.move](#web-move)
+    - [web.bring_to_front](#web-bring-to-front)
+    - [web.tabs](#web-tabs)
+    - [web.tab](#web-tab)
+    - [web.frame](#web-frame)
+    - [web.dialog](#web-dialog)
+    - [web.upload](#web-upload)
+    - [web.download](#web-download)
+  - [Mouse and keyboard](#mouse-and-keyboard)
+    - [mouse.move](#mouse-move)
+    - [mouse.drag](#mouse-drag)
+    - [mouse.scroll](#mouse-scroll)
+    - [mouse.click](#mouse-click)
+    - [mouse.double_click](#mouse-double-click)
+    - [mouse.right_click](#mouse-right-click)
+    - [mouse.down](#mouse-down)
+    - [mouse.up](#mouse-up)
+    - [kb.type](#kb-type)
+    - [kb.key](#kb-key)
+    - [kb.hotkey](#kb-hotkey)
+  - [Screen](#screen)
+    - [screen.shot](#screen-shot)
+    - [screen.pixel](#screen-pixel)
+    - [screen.find](#screen-find)
+  - [Native UI](#native-ui)
+    - [ui.find](#ui-find)
+    - [ui.exists](#ui-exists)
+    - [ui.wait](#ui-wait)
+    - [ui.click](#ui-click)
+    - [ui.type](#ui-type)
+    - [ui.read](#ui-read)
+    - [ui.list](#ui-list)
+  - [Windows](#windows)
+    - [win.find](#win-find)
+    - [win.exists](#win-exists)
+    - [win.activate](#win-activate)
+    - [win.wait](#win-wait)
+    - [win.active](#win-active)
+    - [win.list](#win-list)
+    - [win.close](#win-close)
+    - [win.minimize](#win-minimize)
+    - [win.move](#win-move)
+    - [win.resize](#win-resize)
+    - [win.maximize](#win-maximize)
+    - [win.workspace](#win-workspace)
+    - [win.guard](#win-guard)
 - [A short script](#a-short-script)
 - [License](#license)
 
@@ -171,9 +207,12 @@ Use the path you actually used. `cargo clean` in the clone removes build output.
 | Writable `/dev/uinput` | `mouse.*` and `kb.*` on Wayland, and on X11 when XTEST is missing. | Not a package. `wand doctor` reports it. |
 | X11 with the XTEST extension | `mouse.*` and `kb.*` when the backend is `xtest`. | Comes with the X server. |
 | Chromium | Any `web.*` command. | `chromium` on Arch, Debian, Fedora, and openSUSE. |
-| A desktop session | `win.*`. KDE on Wayland uses KWin. Other X11 desktops use EWMH. | The session you are logged into. |
+| A desktop session | `win.*`. KDE on Wayland uses KWin. GNOME Wayland uses the Window Calls extension. Sway and Hyprland use their IPC tools. X11 uses EWMH. | The session you are logged into. |
+| `xdg-desktop-portal` and the desktop backend | `screen.*` on Wayland. | `xdg-desktop-portal` plus `xdg-desktop-portal-kde`, `-gnome`, `-wlr`, or `-hyprland`. |
+| `grim` | `screen.*` only when `--capture grim` is set. | `grim` on wlroots compositors. |
+| AT-SPI bus | `ui.*`. | Comes with the desktop. `at-spi2-core` on most distributions. |
 
-`wand doctor` prints the distro family, the session, the input backend, `/dev/uinput`, XTEST, and the browser path. `wand doctor --json` prints the same report as JSON. Fields are `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, and `hints`.
+`wand doctor` prints the distro family, the session, the input backend, `/dev/uinput`, XTEST, the browser path, the capture backend, the output scale, and the accessibility bus. `wand doctor --json` prints the same report as JSON. Fields are `distro_id`, `family`, `session`, `desktop`, `backend`, `backend_ok`, `backend_detail`, `uinput`, `xtest`, `browser`, `portal`, `wlroots`, `capture`, `capture_detail`, `screen_scale`, `a11y_bus`, and `hints`.
 
 Chromium is found on `PATH` under one of these names, in this order: `chromium`, `chromium-browser`, `google-chrome-stable`, `google-chrome`.
 
@@ -215,6 +254,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test -p wand-window -- --ignored lists_windows_on_kde
 cargo test -p wand-window -- --ignored lists_windows_on_a_dedicated_x_server
 cargo test -p wand-browser -- --ignored headless_form_round_trip
+cargo test -p wand-browser -- --ignored headless_tabs_frame_dialog_upload_download
 ```
 
 The KWin test uses the current session bus and does not move the pointer. The X11 and XTEST tests run only when `WAND_XVFB` is set, so they never attach to a Wayland `DISPLAY`. The browser test no-ops until `chromium` is on `PATH`.
@@ -290,11 +330,20 @@ wand doctor [--json]
 
 `check` reads the file, splices `include`s, parses, and type-checks. It exits `0` when the script is valid and prints a source span when it is not. It does not move the pointer or open a browser.
 
-`run` does the same checks, then executes. Arguments after the file are `$param[0]`, `$param[1]`, and so on, up to 255. One more argument fails with `too many parameters` before the script runs. Flags are written before the file, as in `wand run --dry-run --backend uinput file.wand 10 20`. `log` lines go to standard error. The exit code is the script's `exit` value. A failed command exits non-zero and prints the file, the line, and the message.
+`run` does the same checks, then executes. Arguments after the file are `$param[0]`, `$param[1]`, and so on, up to 255. One more argument fails with `too many parameters` before the script runs. Flags are written before the file, as in `wand run --dry-run --backend uinput --capture auto file.wand 10 20`. `log` lines go to standard error. The exit code is the script's `exit` value. A failed command exits non-zero and prints the file, the line, and the message.
 
-`--dry-run` prints each action on standard output and does not touch the desktop, the browser, or window state. `web.fill` with `secret` prints `***` instead of the text. Files are not written.
+`--dry-run` prints each action on standard output and does not touch the desktop, the browser, window state, the screen, or the accessibility bus. `web.fill` with `secret` prints `***` instead of the text. Files are not written. `read.*` still reads, so later branches see the file contents. A missing file fails in a dry run the same way as in a real run. `screen.shot` is traced only. `screen.pixel` stores `"#000000"`. `screen.find` stores `null`. A dry-run window map has `x=0`, `y=0`, `w=0`, `h=0`, and null flags. `ui.find` and `ui.wait` store a placeholder element whose `name` is the selector. `ui.exists` stores `true`. `ui.read` stores the selector. `ui.list` stores an empty list.
 
 `--backend` chooses the input device for `mouse.*` and `kb.*`. It is ignored when the script does not use those commands, and during `--dry-run`.
+
+`--capture` chooses the screen backend for `screen.*`. It is ignored when the script does not use those commands, and during `--dry-run`.
+
+| `--capture` | Choice |
+| --- | --- |
+| `auto` | Wayland uses the Screenshot portal. X11 uses `GetImage` on the root window. |
+| `portal` | Require the XDG Desktop Portal Screenshot interface. The first capture may show a consent dialog. |
+| `x11` | Require an X11 root image. Refused on Wayland unless `WAND_XVFB` is set. |
+| `grim` | Run `grim -t png -`. Use this only when you ask for it. |
 
 | `--backend` | Choice |
 | --- | --- |
@@ -306,11 +355,11 @@ wand doctor [--json]
 
 `auto` stays on uinput for a KDE Wayland session with a writable `/dev/uinput`. It does not switch to wlroots, including when those globals are absent. `wand doctor` reports whether the portal and the wlroots globals are present. A missing portal or missing wlroots globals is not an install failure.
 
-`wand emit FILE` type-checks the script and writes one Python file. `-o PATH` sets the output. The default path replaces the script extension with `.py`. Playwright covers `web.*`. Desktop and window helpers are emitted only when the script uses them. A `secret` fill reads the environment. `human` moves become a short stepped path. Window helpers follow the same desktop choice as `win.*`: `kdotool`, `gdbus`, `swaymsg`, `hyprctl`, or `wmctrl`. `cargo test` does not install or run Playwright.
+`wand emit FILE` type-checks the script and writes one Python file. `-o PATH` sets the output. The default path replaces the script extension with `.py`. Playwright covers `web.*`. Desktop and window helpers are emitted only when the script uses them. A `secret` fill reads the environment. `human` moves become a short stepped path. Window helpers follow the same desktop choice as `win.*`: `kdotool`, `gdbus`, `swaymsg`, `hyprctl`, or `wmctrl`. On Wayland, `screen.*` helpers ask the Screenshot portal through `gdbus` and fall back to `grim` or `spectacle`. The v1.1 commands, and `win.find`, `win.wait`, `web.wait_for`, `web.read`, and `assert`, emit real Python so a `try` block can be reproduced. `cargo test` does not install or run Playwright.
 
 `fmt` rewrites the file in place: two-space indents, spaces around `=` and operators, and default options omitted. `wand fmt FILE --check` exits `1` and writes nothing when the file would change. A script that does not parse is left untouched.
 
-`win.*` picks a backend from the session. KDE on Wayland uses a KWin script. Any other X11 session uses EWMH. Wayland sessions that are not KDE have no window backend in this version, and those commands fail.
+`win.*` picks a backend from the session. KDE on Wayland uses a KWin script. GNOME Wayland uses the Window Calls extension. Sway and Hyprland use their IPC tools. Any X11 session uses EWMH.
 
 ## The language
 
@@ -353,6 +402,29 @@ Map keys are identifiers or quoted strings. A window value is a map with `title`
 
 Lists and maps may have a trailing comma.
 
+JSON from `read.json`, `parse.json`, and `web.eval ... json` maps onto these values. `null`, bools, and strings stay as they are. An integer that fits in a 64-bit signed integer becomes an int. A larger integer becomes a string of its digits. A non-integer number such as `1.5` or `2e3` becomes a string of the JSON text, because Wand has no float type. `floats=error` rejects that number instead. An array becomes a list. An object becomes a map. Nesting deeper than 128 levels fails with `JSON is nested too deeply`.
+
+### Built-in functions
+
+These calls work anywhere an expression is allowed, including assignment, `if`, and `{{ }}`. Names are reserved, so `fn len(...)` is rejected the same way as `fn now(...)`.
+
+| Call | Result |
+| --- | --- |
+| `len($x)` | int. List, map, or string. A string counts Unicode scalars. |
+| `keys($map)` | list of strings, sorted |
+| `has($map, $key)` or `has($list, $value)` | bool |
+| `trim`, `trim_start`, `trim_end` | string |
+| `split($s, $sep)` | list. An empty separator fails. |
+| `join($list, $sep)` | string |
+| `contains`, `starts_with`, `ends_with` | bool |
+| `replace($s, $old, $new)` | string. Literal, every occurrence. |
+| `lower`, `upper` | string |
+| `substr($s, $start, $len)` | string. Clamped to the bounds. A negative start counts from the end. |
+| `int($s)` | int. Strict integer parse. |
+| `str($v)` | string form of any value |
+
+A wrong type fails at check time when the type is known, and at runtime otherwise. `len(3)` is `len needs a list, map or string`.
+
 `$name[INDEX]` reads one element of a list. `INDEX` is an integer expression, so `$items[0]`, `$items[$i]`, `$items[1 + 2]`, and `$grid[1][0]` all work. The element has no fixed type. `$wins[0].title` reads a field of that element. A negative index or an index past the last element is `list index is out of range`. Indexing anything other than a list is `index needs a list`. A non-integer index is `list index needs an integer`, or `non-integer value used where a number is required` when the value is only known at runtime. `$param[N]` is still a script argument. A variable named `$param` cannot be indexed.
 
 ### Operators
@@ -390,15 +462,34 @@ end
 repeat while CONDITION
 end
 
+for $item in $list
+end
+
+for $i, $item in $list
+end
+
+for $key, $value in $map
+end
+
+try
+  # body
+else
+  # runs when the body fails
+end
+
 break
 assert CONDITION "message"
 include "other.wand"
 exit 1
 ```
 
-`if` requires a bool. `else` is optional. `end` closes `if`, `repeat`, and `fn`. `else` inside `repeat` is an error. An unclosed block is an error. A function is a top-level block.
+`if` requires a bool. `else` is optional on `if`. `end` closes `if`, `repeat`, `for`, `try`, and `fn`. `else` without `if` or `try` is an error. An unclosed block is an error. A function is a top-level block.
 
-`repeat COUNT` requires an integer. `as $i` is optional. The index is an integer. `repeat while` requires a bool. `break` is valid only inside a repeat. `assert` stops the script when the condition is false. The message is optional.
+`repeat COUNT` requires an integer. `as $i` is optional. The index is an integer. `repeat while` requires a bool. `break` is valid only inside a `repeat` or a `for`. `assert` stops the script when the condition is false. The message is optional.
+
+`for` walks a snapshot of the list or map taken at the start of the loop, so `append` inside the loop does not add another turn. One variable on a list binds each item. Two variables on a list bind the index and the item. Two variables on a map bind the key and the value, in sorted key order. The loop variables stay visible after `end`.
+
+`try` requires `else`, which may be empty. If any command or expression in the body fails, the rest of the body is skipped and the `else` body runs. `$error` is then a map with `message`, `line`, and `file`. `file` is the top-level script path. `$error` keeps that value after `end`. `break`, `return`, and `exit` leave the `try` and are not caught. An `assert` failure is caught. Variables first assigned in the `try` body are untyped after `end`, because the body may have stopped early.
 
 `include "path"` is a plain string with no interpolation. The path is relative to the file that contains the `include`. The included text is spliced in before the check and the run. A missing file reports `cannot read`. A cycle reports `include cycle`. `include` still pastes the whole file.
 
@@ -582,6 +673,16 @@ web.wait_for SELECTOR state=visible timeout=10s
 
 Wait until the element matches `state`. `visible` means it has a box and is not `display: none` or `visibility: hidden`. `hidden` means missing or not shown. `attached` means it is in the document. The default timeout is 10 seconds. The check repeats every 50 milliseconds.
 
+<a id="web-exists"></a>
+### web.exists
+
+```
+web.exists SELECTOR into $ok
+web.exists SELECTOR state=visible timeout=2s into $ok
+```
+
+Poll like `web.wait_for` and store `true` or `false`. The default timeout is `0s`, a single check. A timeout stores `false`. `no page is open` still fails. `--dry-run` stores `true`.
+
 <a id="web-read"></a>
 ### web.read
 
@@ -638,9 +739,10 @@ Write a PNG of the page, or of one element. The parent directory is created when
 ```
 web.eval JAVASCRIPT
 web.eval JAVASCRIPT into $name
+web.eval JAVASCRIPT json into $name
 ```
 
-Run JavaScript. With `into`, `$name` stores the string result. The command fails when no page is open.
+Run JavaScript. With `into`, `$name` stores the string result. `json` stores the structured result with the JSON mapping under Values, and requires `into`. The command fails when no page is open.
 
 <a id="web-move"></a>
 ### web.move
@@ -660,6 +762,76 @@ web.bring_to_front
 ```
 
 Bring the automated page to the front through the DevTools protocol. The command fails when no page is open.
+
+<a id="web-tabs"></a>
+### web.tabs
+
+```
+web.tabs into $tabs
+```
+
+Store a list of tab maps. Each map has `index`, `title`, `url`, and `active`. `index` is the position in that list, starting at 0. After a click opens a popup, the current page stays the opener until `web.tab` switches. `web.tabs` still lists the new tab. `--dry-run` stores `[{index: 0, title: "<dry-run>", url: "", active: true}]`. The command fails when no page is open.
+
+<a id="web-tab"></a>
+### web.tab
+
+```
+web.tab 1
+web.tab title="Inbox"
+web.tab url="mail."
+web.tab new "https://example.test"
+web.tab close
+```
+
+Switch the current page. An index selects that position from `web.tabs`. `title=` and `url=` match a substring. `new` opens a tab and switches to it. `close` closes the current tab and switches to the last remaining tab. Switching clears the current frame. No match is `no tab matching …`. The command fails when no page is open.
+
+<a id="web-frame"></a>
+### web.frame
+
+```
+web.frame "#payment-iframe"
+web.frame main
+```
+
+Later selector commands (`web.click`, `web.fill`, `web.read`, `web.wait_for`, `web.exists`, `web.select`, `web.type`, `web.upload`, `web.move`) resolve inside the selected frame. `web.frame` inside a frame searches the current frame. `main` returns to the top document. Same-process frames are supported. A cross-origin frame fails with `cross-origin frame is not supported`. A missing frame is `could not find frame SELECTOR`. The command fails when no page is open.
+
+<a id="web-dialog"></a>
+### web.dialog
+
+```
+web.dialog accept
+web.dialog dismiss
+web.dialog accept prompt="text"
+```
+
+Set the policy for the next JavaScript dialog: `alert`, `confirm`, `prompt`, or `beforeunload`. Set the policy before the action that opens the dialog, because the dialog blocks the page. Without a policy, Wand accepts `alert` and dismisses the other dialogs. `prompt=` is used only when accepting a prompt. The policy is consumed by the next dialog. The command fails when no page is open.
+
+<a id="web-upload"></a>
+### web.upload
+
+```
+web.upload "input[type=file]" "/home/ebeli/doc.pdf"
+web.upload "input[type=file]" "/a.pdf" "/b.pdf"
+```
+
+Set files on a file input, including a hidden input. Relative paths are resolved against the current directory. A missing file fails with `cannot read PATH` before the browser is contacted. The command fails when no page is open.
+
+<a id="web-download"></a>
+### web.download
+
+```
+web.download into $path
+web.download dir="/tmp/dl" timeout=60s into $path
+```
+
+Wait for the next completed download and store its final path. Downloads that finish before `web.download` runs are kept until the next `web.download` consumes them. Start the download, then wait:
+
+```
+web.click "#export"
+web.download into $file
+```
+
+The default directory is `$XDG_DOWNLOAD_DIR`, or the current directory when that variable is unset. `dir=` overrides the directory. The default timeout is 60 seconds. A canceled download fails with `download was canceled`. A timeout fails with `timed out waiting for a download`. `--dry-run` stores `"<dry-run>"`. The command fails when no page is open.
 
 <a id="mouse-move"></a>
 ### mouse.move
@@ -769,6 +941,8 @@ printf '%s\n' {{$name}}
 
 Run the lines between `@shell` and `@endshell` as one script in the login shell from `$SHELL`. `@SHELL` is the same keyword. The lines keep their case, blank lines, and `#` lines. `$name` is shell syntax. `{{$name}}`, `{{$env.NAME}}`, and `{{expr}}` insert a Wand value as one quoted shell word. A space, a quote, or a `;` in the value stays inside that word. Fish quoting is used when `$SHELL` ends with `fish`. Any other shell gets POSIX single quotes. `\{{` writes a literal `{{`. A missing variable or a missing `}}` fails before the shell runs. `--dry-run` still checks those markers. `cd`, variables, and pipes carry to the next line. A non-zero exit stops the script with `shell exited with status N`. A missing `$SHELL` is `cannot run shell`. `--dry-run` does not start the shell. An unclosed `@shell`, an `@endshell` with no open block, and a nested `@shell` are errors.
 
+`@endshell into $out` captures stdout. One trailing newline is removed. stderr still goes to the terminal. `$out` is UTF-8, with invalid bytes replaced. `@endshell status=$code` stores the exit code and continues. A process killed by a signal stores `128` plus the signal. Without `status=`, a non-zero exit still fails. `status=` may be used without `into`. `--dry-run` does not start the shell, stores `""` in `into` and `0` in `status=`, and traces `shell into $out`.
+
 `wand fmt` indents the body one level deeper than `@shell`, the same way it indents `if` and `repeat`.
 
 <a id="kb-type"></a>
@@ -801,6 +975,70 @@ kb.hotkey COMBO
 
 Press a chord. Keys are separated by `+`, and at least two are required. Example: `kb.hotkey ctrl+shift+t`. The modifiers are released after the chord.
 
+<a id="files"></a>
+### Files
+
+<a id="read-text"></a>
+### read.text
+
+```
+read.text PATH into $text
+```
+
+Read the whole file as UTF-8 into `$text`. One trailing newline is kept. Invalid UTF-8 is `PATH is not valid UTF-8`. A missing file is `cannot read PATH: ...`. The file is read during `--dry-run`.
+
+<a id="read-lines"></a>
+### read.lines
+
+```
+read.lines PATH into $lines
+```
+
+Read the file and store a list of strings. Lines split on `\n`. A trailing `\r` is stripped from each line. One empty trailing element caused by a final newline is dropped.
+
+<a id="read-json"></a>
+### read.json
+
+```
+read.json PATH into $data
+read.json PATH into $data floats=error
+```
+
+Read the file and parse JSON. The mapping is described under Values. Invalid JSON is `invalid JSON at line L column C`.
+
+<a id="read-csv"></a>
+### read.csv
+
+```
+read.csv PATH into $rows
+read.csv PATH into $rows header=false
+read.csv PATH into $rows delimiter=";"
+```
+
+Read CSV. The default `header=true` uses the first record as map keys. A short row gets `""` for missing keys. Extra fields fail and name the line. `header=false` stores a list of lists. `delimiter` is one character. `delimiter="\\t"` is a tab. Quoting follows RFC 4180. A leading UTF-8 BOM is stripped. Every cell is a string.
+
+<a id="parse-json"></a>
+### parse.json
+
+```
+parse.json TEXT into $data
+parse.json TEXT into $data floats=error
+```
+
+Parse a string with the same mapping as `read.json`.
+
+<a id="lists"></a>
+### Lists
+
+<a id="append"></a>
+### append
+
+```
+append &$list VALUE
+```
+
+Add `VALUE` to the end of `$list`. The `&` is required. The target must be a variable that holds a list. `append $list VALUE` is `append expects &$variable`.
+
 <a id="save-text"></a>
 ### save.text
 
@@ -831,6 +1069,16 @@ save.json PATH VALUE append
 
 Write one JSON value and a newline. `VALUE` may be any wand value. Without `append`, the file is replaced. With `append`, another JSON line is added. This is a sequence of JSON values, not one JSON array.
 
+<a id="win-exists"></a>
+### win.exists
+
+```
+win.exists TITLE into $ok
+win.exists TITLE class=CLASS into $ok
+```
+
+List windows once and store `true` or `false`. A missing match is not an error. A missing window backend still fails. `--dry-run` stores `true`.
+
 <a id="win-find"></a>
 ### win.find
 
@@ -840,6 +1088,8 @@ win.find TITLE class=CLASS pid=PID into $name
 ```
 
 Find the first window whose title contains `TITLE`. `class`, when set, must match exactly. `pid`, when set, must match that process. The result is stored in `$name` as a window map. No match fails the script.
+
+A window map always has `title`, `class`, `pid`, and `handle`. It also has `x`, `y`, `w`, `h`, `focused`, `minimized`, `maximized`, and `workspace`. Geometry is in the same logical coordinates as `mouse.move`. A backend that does not know a field stores `null`, so a script can test `$w.x != null`.
 
 <a id="win-activate"></a>
 ### win.activate
@@ -897,6 +1147,173 @@ win.minimize TARGET
 ```
 
 Minimize a window. Sway moves it to the scratchpad. Hyprland moves it to the special workspace `minimized`.
+
+<a id="win-move"></a>
+### win.move
+
+```
+win.move TARGET X Y
+```
+
+Move a window so its top-left corner is at `X`, `Y`. `TARGET` is a title or a window map. KDE uses a KWin script. X11 uses `_NET_MOVERESIZE_WINDOW`. Sway and Hyprland move a floating window. A tiled Sway or Hyprland window fails with `window is tiled; float it first`. GNOME Wayland fails with `win.move is not supported on GNOME Wayland`. `--dry-run` traces the command and does not move anything.
+
+<a id="win-resize"></a>
+### win.resize
+
+```
+win.resize TARGET W H
+```
+
+Resize a window to `W` by `H`. The same backends and tiled-window rule as `win.move` apply. GNOME Wayland fails with `win.resize is not supported on GNOME Wayland`. `--dry-run` traces the command only.
+
+<a id="win-maximize"></a>
+### win.maximize
+
+```
+win.maximize TARGET
+win.maximize TARGET off
+```
+
+Maximize a window, or restore it with `off`. KDE and X11 support this. GNOME uses the Window Calls extension when that method exists. Sway and Hyprland fail with `win.maximize is not supported` and the backend name. `--dry-run` traces the command only.
+
+<a id="win-workspace"></a>
+### win.workspace
+
+```
+win.workspace TARGET N
+```
+
+Move a window to workspace `N`. `N` is an index or a workspace name. KDE, Sway, Hyprland, and X11 support this. GNOME uses the extension when that method exists. `--dry-run` traces the command only.
+
+| Placement | KDE Wayland | GNOME Wayland | Sway | Hyprland | X11 |
+| --- | --- | --- | --- | --- | --- |
+| `win.move` | yes | no | floating only | floating only | yes |
+| `win.resize` | yes | no | floating only | floating only | yes |
+| `win.maximize` | yes | if the extension exposes it | no | no | yes |
+| `win.workspace` | yes | if the extension exposes it | yes | yes | yes |
+
+<a id="screen"></a>
+## Screen
+
+`screen.*` captures the desktop in physical pixels and reports results in the same logical coordinates as `mouse.move`. Capture a template on the same machine and scale that will run the script. A template from another scale will not match.
+
+On Wayland the first portal capture may show a consent dialog. Some desktops remember that choice. `wand emit` writes Pillow helpers for these commands and marks `# requires: pip install pillow`.
+
+<a id="screen-shot"></a>
+### screen.shot
+
+```
+screen.shot PATH
+screen.shot PATH region=X,Y,W,H
+```
+
+Write a PNG of the desktop, or of `region`. `region` uses logical coordinates. A missing parent directory is created. `--dry-run` traces the command and writes nothing. A write failure is `cannot write PATH: …`.
+
+<a id="screen-pixel"></a>
+### screen.pixel
+
+```
+screen.pixel X Y into $color
+```
+
+Store the colour at logical `X`, `Y` as lowercase `"#rrggbb"`. A point outside the screen fails with `pixel X,Y is outside the screen`. `--dry-run` stores `"#000000"`.
+
+<a id="screen-find"></a>
+### screen.find
+
+```
+screen.find PATH into $hit
+screen.find PATH region=X,Y,W,H threshold=0.95 timeout=5s into $hit
+screen.find PATH exact into $hit
+```
+
+Search the desktop for the PNG at `PATH`. A match stores `{x, y, w, h, cx, cy, score}`. `cx` and `cy` are the centre, ready for `mouse.click`. `score` is an integer permille from 0 to 1000. `threshold=0.95` becomes 950. `threshold=950` is accepted when it is at least 2. The default threshold is 900. The default timeout is `0s`, which captures once. A longer timeout captures again every 250 ms. A miss stores `null`. `exact` requires identical pixels. A search that is too large fails with `search area too large; set region=`. `--dry-run` stores `null` and does not read the template.
+
+On HiDPI and mixed-scale desktops, each output is mapped with its own scale. If the output layout cannot be read, Wand assumes scale 1 and `wand doctor` says so.
+
+<a id="native-ui"></a>
+## Native UI
+
+`ui.*` walks the AT-SPI tree. The selector is the accessible name. Matching is a case-insensitive substring unless `exact` is set. `role=` filters by AT-SPI role name, case-insensitive, and may contain spaces. `app=` filters by application name. `index=N` picks the Nth match and defaults to `0`.
+
+An element map is `{name, role, app, x, y, w, h, cx, cy, enabled, focused, actions}`. Bounds are screen coordinates when the toolkit reports them. `cx` and `cy` are the centre.
+
+Coverage is best effort. GTK 3 and 4 usually expose a full tree. Qt 6 and KDE Plasma do so when Qt accessibility is active; `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` helps. Electron and Chromium enable accessibility lazily; launch them with `--force-renderer-accessibility` for a full tree. Java Swing needs the Java ATK wrapper. Games and custom-drawn canvases have no tree; use `screen.find`.
+
+`wand emit` writes `pyatspi` helpers and marks `# requires: python3-atspi (pyatspi)`. A missing `pyatspi` raises `ui.* needs pyatspi: install python3-atspi`.
+
+<a id="ui-find"></a>
+### ui.find
+
+```
+ui.find NAME into $el
+ui.find NAME role=ROLE app=APP index=N exact into $el
+```
+
+Store the matching element. A miss fails with `no element matching NAME`. `--dry-run` stores a placeholder whose `name` is `NAME`.
+
+<a id="ui-exists"></a>
+### ui.exists
+
+```
+ui.exists NAME into $ok
+ui.exists NAME role=ROLE app=APP index=N exact into $ok
+```
+
+Store `true` or `false`. A missing match is not an error. A missing accessibility bus still fails. `--dry-run` stores `true`.
+
+<a id="ui-wait"></a>
+### ui.wait
+
+```
+ui.wait NAME into $el
+ui.wait NAME role=ROLE app=APP timeout=10s into $el
+```
+
+Poll every 100 ms until the element appears. The default timeout is 10 seconds. A timeout fails with `timed out waiting for NAME`. `--dry-run` stores the same placeholder as `ui.find`.
+
+<a id="ui-click"></a>
+### ui.click
+
+```
+ui.click NAME
+ui.click NAME role=ROLE app=APP
+ui.click $el
+ui.click NAME via=action
+ui.click NAME via=mouse
+```
+
+If the element exposes an AT-SPI action named `click`, `press`, or `activate`, Wand calls that action. Otherwise it clicks the centre of the bounds through the mouse backend, which honours `win.guard`. `via=action` requires an action and fails with `element has no click action` when none is present. `via=mouse` always uses the pointer. `ui.click $el` uses a map from `ui.find` or `ui.wait`. `--dry-run` traces the command and does not click.
+
+<a id="ui-type"></a>
+### ui.type
+
+```
+ui.type NAME TEXT
+ui.type NAME TEXT role=ROLE app=APP
+```
+
+Try `EditableText` first. If the element cannot take text that way, Wand clicks it, sends `ctrl+a`, and types `TEXT` with the keyboard backend. A miss fails with `no element matching NAME`. `--dry-run` traces the command and types nothing.
+
+<a id="ui-read"></a>
+### ui.read
+
+```
+ui.read NAME into $text
+ui.read NAME role=ROLE app=APP into $text
+```
+
+Store the accessible text when the `Text` interface exists, otherwise the accessible name. A miss fails with `no element matching NAME`. `--dry-run` stores `NAME`.
+
+<a id="ui-list"></a>
+### ui.list
+
+```
+ui.list into $els
+ui.list app=APP into $els
+```
+
+Store a list of element maps. `app=` keeps one application. `--dry-run` stores an empty list.
 
 <a id="win-guard"></a>
 ### win.guard

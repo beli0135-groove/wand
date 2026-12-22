@@ -15,13 +15,17 @@ pub struct DoctorReport {
     pub browser: String,
     pub portal: String,
     pub wlroots: String,
+    pub capture: String,
+    pub capture_detail: String,
+    pub screen_scale: String,
+    pub a11y_bus: String,
     pub hints: Vec<String>,
 }
 
 impl DoctorReport {
     pub fn text(&self) -> String {
         let mut out = format!(
-            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\nportal    {portal}\nwlroots   {wlroots}\n",
+            "distro    {id:<16} family: {family}\nsession   {session}\ndesktop   {desktop}\nbackend   {backend:<10} {state}\n          {detail}\nuinput    {uinput}\nxtest     {xtest}\nbrowser   {browser}\nportal    {portal}\nwlroots   {wlroots}\ncapture   {capture}\n          {capture_detail}\nscale     {screen_scale}\na11y      {a11y_bus}\n",
             id = self.distro_id,
             family = self.family,
             session = self.session,
@@ -34,6 +38,10 @@ impl DoctorReport {
             browser = self.browser,
             portal = self.portal,
             wlroots = self.wlroots,
+            capture = self.capture,
+            capture_detail = self.capture_detail,
+            screen_scale = self.screen_scale,
+            a11y_bus = self.a11y_bus,
         );
         if !self.hints.is_empty() {
             out.push_str("\nInstall what is missing:\n");
@@ -99,6 +107,15 @@ pub fn diagnose(
             "missing".to_owned()
         }
     };
+    let (capture, capture_detail, screen_scale) =
+        capture_fields(snapshot.session_kind(), &mut hints);
+    let a11y_bus = wand_a11y::a11y_bus_status();
+    if a11y_bus == "disabled" {
+        hints.push(
+            "enable accessibility in system settings or set gsettings set org.gnome.desktop.interface toolkit-accessibility true"
+                .to_owned(),
+        );
+    }
     DoctorReport {
         distro_id,
         family: family.to_owned(),
@@ -122,8 +139,34 @@ pub fn diagnose(
             "missing"
         }
         .to_owned(),
+        capture,
+        capture_detail,
+        screen_scale,
+        a11y_bus,
         hints,
     }
+}
+
+fn capture_fields(session: SessionKind, hints: &mut Vec<String>) -> (String, String, String) {
+    let (capture, capture_detail) = wand_screen::capture_status();
+    if session == SessionKind::Wayland && capture != "portal" {
+        hints.push(
+            "install xdg-desktop-portal and the desktop backend (xdg-desktop-portal-kde, xdg-desktop-portal-gnome, xdg-desktop-portal-wlr, or xdg-desktop-portal-hyprland)"
+                .to_owned(),
+        );
+    }
+    let outputs = wand_desktop::desktop_outputs();
+    let screen_scale = if outputs.is_empty() {
+        hints.push("could not read the output layout; screen.* assumes scale 1".to_owned());
+        "unknown".to_owned()
+    } else {
+        outputs
+            .iter()
+            .map(|output| format!("{}:{}", output.name, output.scale))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (capture, capture_detail, screen_scale)
 }
 
 fn browser_hint(family: &str) -> String {
@@ -200,6 +243,26 @@ mod tests {
         assert!(report.hints.iter().any(|hint| hint.contains("pacman")));
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["family"], "arch");
+        assert!(json.get("capture").is_some());
+        assert!(json.get("capture_detail").is_some());
+        assert!(json.get("screen_scale").is_some());
+        assert!(json.get("a11y_bus").is_some());
+        assert!(
+            matches!(
+                report.a11y_bus.as_str(),
+                "enabled" | "disabled" | "unavailable"
+            ),
+            "{}",
+            report.a11y_bus
+        );
+        if report.a11y_bus == "disabled" {
+            assert!(
+                report
+                    .hints
+                    .iter()
+                    .any(|hint| hint.contains("toolkit-accessibility"))
+            );
+        }
     }
 
     #[test]

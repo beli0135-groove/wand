@@ -24,6 +24,7 @@ pub use probe::{
     BackendChoice, BackendKind, SessionKind, SessionSnapshot, select_backend, uinput_hint,
     uinput_is_writable,
 };
+pub use screen::{OutputLayout, desktop_outputs};
 pub use uinput::UinputDesktop;
 pub use wlroots::{WlrootsDesktop, WlrootsGlobals, classify_globals};
 pub use xtest::XTestDesktop;

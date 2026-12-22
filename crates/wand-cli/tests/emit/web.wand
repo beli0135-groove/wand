@@ -1,0 +1,9 @@
+web.open
+web.tabs into $tabs
+web.tab 0
+web.frame main
+web.dialog accept
+web.upload "#file" "a.txt"
+web.download into $path
+web.exists "#ok" into $ok
+web.close

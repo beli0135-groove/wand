@@ -10,7 +10,7 @@ use crate::error::CheckError;
 use crate::op::{
     CodeExpr, Expr, Function, KbType, MouseButton, MouseClick, MouseDrag, MouseMove, MouseScroll,
     Op, OpKind, Param, Part, Program, WebClick, WebEval, WebFill, WebGoto, WebMove, WebOpen,
-    WebPress, WebRead, WebScreenshot, WebSelect, WebType, WebWait, WinGuard,
+    WebPress, WebRead, WebScreenshot, WebSelect, WebTab, WebType, WebWait, WinGuard,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,7 +98,10 @@ fn register_fn(
     params: &[wand_syntax::Param],
     sigs: &mut Sigs,
 ) -> Result<(), CheckError> {
-    if is_builtin(name) || matches!(name, "true" | "false" | "null" | "now") {
+    if is_builtin(name)
+        || wand_syntax::is_builtin_fn(name)
+        || matches!(name, "true" | "false" | "null" | "now")
+    {
         return Err(CheckError::new(
             span,
             format!("{name} is not a function name"),
@@ -342,11 +345,12 @@ fn lower_stmt(
         }),
         StmtKind::WebEval(eval) => {
             if let Some(name) = &eval.into {
-                env.insert(name.clone(), Ty::Str);
+                env.insert(name.clone(), if eval.json { Ty::Any } else { Ty::Str });
             }
             OpKind::WebEval(WebEval {
                 source: text_expr(&eval.source, env, sigs)?,
                 into: eval.into.clone(),
+                json: eval.json,
             })
         }
         StmtKind::WebMove(mv) => OpKind::WebMove(WebMove {
@@ -358,6 +362,40 @@ fn lower_stmt(
             },
         }),
         StmtKind::WebBringToFront => OpKind::WebBringToFront,
+        StmtKind::WebTabs { into } => {
+            env.insert(into.clone(), Ty::List);
+            OpKind::WebTabs { into: into.clone() }
+        }
+        StmtKind::WebTab(tab) => OpKind::WebTab(match tab {
+            wand_syntax::WebTab::Index(index) => WebTab::Index(number_expr(index, env, sigs)?),
+            wand_syntax::WebTab::Title(title) => WebTab::Title(text_expr(title, env, sigs)?),
+            wand_syntax::WebTab::Url(url) => WebTab::Url(text_expr(url, env, sigs)?),
+            wand_syntax::WebTab::New(url) => WebTab::New(text_expr(url, env, sigs)?),
+            wand_syntax::WebTab::Close => WebTab::Close,
+        }),
+        StmtKind::WebFrame { main, selector } => OpKind::WebFrame {
+            main: *main,
+            selector: optional_text(selector.as_ref(), env, sigs)?,
+        },
+        StmtKind::WebDialog { accept, prompt } => OpKind::WebDialog {
+            accept: *accept,
+            prompt: optional_text(prompt.as_ref(), env, sigs)?,
+        },
+        StmtKind::WebUpload { selector, paths } => OpKind::WebUpload {
+            selector: text_expr(selector, env, sigs)?,
+            paths: paths
+                .iter()
+                .map(|path| text_expr(path, env, sigs))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        StmtKind::WebDownload { dir, timeout, into } => {
+            env.insert(into.clone(), Ty::Str);
+            OpKind::WebDownload {
+                dir: optional_text(dir.as_ref(), env, sigs)?,
+                timeout: *timeout,
+                into: into.clone(),
+            }
+        }
         StmtKind::MouseMove(mv) => OpKind::MouseMove(MouseMove {
             x: number_expr(&mv.x, env, sigs)?,
             y: number_expr(&mv.y, env, sigs)?,
@@ -395,13 +433,28 @@ fn lower_stmt(
         StmtKind::MouseUp(hold) => OpKind::MouseUp(MouseButton {
             button: hold.button,
         }),
-        StmtKind::Shell { lines, .. } => {
+        StmtKind::Shell {
+            lines,
+            into,
+            status,
+            ..
+        } => {
             let mut lowered = Vec::with_capacity(lines.len());
             for line in lines {
                 check_parts(line, env, sigs)?;
                 lowered.push(lower_parts(line)?);
             }
-            OpKind::Shell { lines: lowered }
+            if let Some(name) = into {
+                env.insert(name.clone(), Ty::Str);
+            }
+            if let Some(name) = status {
+                env.insert(name.clone(), Ty::Int);
+            }
+            OpKind::Shell {
+                lines: lowered,
+                into: into.clone(),
+                status: status.clone(),
+            }
         }
         StmtKind::KbType(typed) => OpKind::KbType(KbType {
             text: text_expr(&typed.text, env, sigs)?,
@@ -594,6 +647,177 @@ fn lower_stmt(
                 target: lower_expr(target)?,
             }
         }
+        StmtKind::WinMove { target, x, y } => {
+            expect_window(target, env, sigs)?;
+            OpKind::WinMove {
+                target: lower_expr(target)?,
+                x: number_expr(x, env, sigs)?,
+                y: number_expr(y, env, sigs)?,
+            }
+        }
+        StmtKind::WinResize { target, w, h } => {
+            expect_window(target, env, sigs)?;
+            OpKind::WinResize {
+                target: lower_expr(target)?,
+                w: number_expr(w, env, sigs)?,
+                h: number_expr(h, env, sigs)?,
+            }
+        }
+        StmtKind::WinMaximize { target, on } => {
+            expect_window(target, env, sigs)?;
+            OpKind::WinMaximize {
+                target: lower_expr(target)?,
+                on: *on,
+            }
+        }
+        StmtKind::WinWorkspace { target, workspace } => {
+            expect_window(target, env, sigs)?;
+            OpKind::WinWorkspace {
+                target: lower_expr(target)?,
+                workspace: text_expr(workspace, env, sigs)?,
+            }
+        }
+        StmtKind::ScreenShot { path, region } => OpKind::ScreenShot {
+            path: text_expr(path, env, sigs)?,
+            region: lower_region(region, env, sigs)?,
+        },
+        StmtKind::ScreenPixel { x, y, into } => {
+            env.insert(into.clone(), Ty::Str);
+            OpKind::ScreenPixel {
+                x: number_expr(x, env, sigs)?,
+                y: number_expr(y, env, sigs)?,
+                into: into.clone(),
+            }
+        }
+        StmtKind::ScreenFind {
+            path,
+            region,
+            threshold,
+            timeout,
+            exact,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Any);
+            OpKind::ScreenFind {
+                path: text_expr(path, env, sigs)?,
+                region: lower_region(region, env, sigs)?,
+                threshold: *threshold,
+                timeout: *timeout,
+                exact: *exact,
+                into: into.clone(),
+            }
+        }
+        StmtKind::UiFind {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Any);
+            OpKind::UiFind {
+                name: text_expr(name, env, sigs)?,
+                role: optional_text(role.as_ref(), env, sigs)?,
+                app: optional_text(app.as_ref(), env, sigs)?,
+                index: optional_number(index.as_ref(), env, sigs)?,
+                exact: *exact,
+                into: into.clone(),
+            }
+        }
+        StmtKind::UiExists {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Bool);
+            OpKind::UiExists {
+                name: text_expr(name, env, sigs)?,
+                role: optional_text(role.as_ref(), env, sigs)?,
+                app: optional_text(app.as_ref(), env, sigs)?,
+                index: optional_number(index.as_ref(), env, sigs)?,
+                exact: *exact,
+                into: into.clone(),
+            }
+        }
+        StmtKind::UiWait {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            timeout,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Any);
+            OpKind::UiWait {
+                name: text_expr(name, env, sigs)?,
+                role: optional_text(role.as_ref(), env, sigs)?,
+                app: optional_text(app.as_ref(), env, sigs)?,
+                index: optional_number(index.as_ref(), env, sigs)?,
+                exact: *exact,
+                timeout: *timeout,
+                into: into.clone(),
+            }
+        }
+        StmtKind::UiClick {
+            target,
+            role,
+            app,
+            index,
+            exact,
+            via,
+        } => OpKind::UiClick {
+            target: lower_expr(target)?,
+            role: optional_text(role.as_ref(), env, sigs)?,
+            app: optional_text(app.as_ref(), env, sigs)?,
+            index: optional_number(index.as_ref(), env, sigs)?,
+            exact: *exact,
+            via: *via,
+        },
+        StmtKind::UiType {
+            name,
+            text,
+            role,
+            app,
+            index,
+            exact,
+        } => OpKind::UiType {
+            name: text_expr(name, env, sigs)?,
+            text: text_expr(text, env, sigs)?,
+            role: optional_text(role.as_ref(), env, sigs)?,
+            app: optional_text(app.as_ref(), env, sigs)?,
+            index: optional_number(index.as_ref(), env, sigs)?,
+            exact: *exact,
+        },
+        StmtKind::UiRead {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Str);
+            OpKind::UiRead {
+                name: text_expr(name, env, sigs)?,
+                role: optional_text(role.as_ref(), env, sigs)?,
+                app: optional_text(app.as_ref(), env, sigs)?,
+                index: optional_number(index.as_ref(), env, sigs)?,
+                exact: *exact,
+                into: into.clone(),
+            }
+        }
+        StmtKind::UiList { app, into } => {
+            env.insert(into.clone(), Ty::List);
+            OpKind::UiList {
+                app: optional_text(app.as_ref(), env, sigs)?,
+                into: into.clone(),
+            }
+        }
         StmtKind::WinGuard(guard) => {
             expect_window(&guard.target, env, sigs)?;
             OpKind::WinGuard(WinGuard {
@@ -607,6 +831,138 @@ fn lower_stmt(
             })
         }
         StmtKind::WinGuardOff => OpKind::WinGuardOff,
+        StmtKind::ReadText { path, into } => {
+            env.insert(into.clone(), Ty::Str);
+            OpKind::ReadText {
+                path: text_expr(path, env, sigs)?,
+                into: into.clone(),
+            }
+        }
+        StmtKind::ReadLines { path, into } => {
+            env.insert(into.clone(), Ty::List);
+            OpKind::ReadLines {
+                path: text_expr(path, env, sigs)?,
+                into: into.clone(),
+            }
+        }
+        StmtKind::ReadJson {
+            path,
+            into,
+            floats_error,
+        } => {
+            env.insert(into.clone(), Ty::Any);
+            OpKind::ReadJson {
+                path: text_expr(path, env, sigs)?,
+                into: into.clone(),
+                floats_error: *floats_error,
+            }
+        }
+        StmtKind::ReadCsv {
+            path,
+            into,
+            header,
+            delimiter,
+        } => {
+            env.insert(into.clone(), Ty::List);
+            OpKind::ReadCsv {
+                path: text_expr(path, env, sigs)?,
+                into: into.clone(),
+                header: *header,
+                delimiter: *delimiter,
+            }
+        }
+        StmtKind::ParseJson {
+            text,
+            into,
+            floats_error,
+        } => {
+            env.insert(into.clone(), Ty::Any);
+            OpKind::ParseJson {
+                text: text_expr(text, env, sigs)?,
+                into: into.clone(),
+                floats_error: *floats_error,
+            }
+        }
+        StmtKind::Append { list, value } => {
+            let ty = known(list, stmt.span.clone(), env)?;
+            if !matches!(ty, Ty::List | Ty::Any) {
+                return Err(CheckError::new(stmt.span.clone(), "append needs a list"));
+            }
+            let _ = expr_ty(value, env, sigs)?;
+            OpKind::Append {
+                list: list.clone(),
+                value: lower_expr(value)?,
+            }
+        }
+        StmtKind::WinExists { title, class, into } => {
+            env.insert(into.clone(), Ty::Bool);
+            OpKind::WinExists {
+                title: text_expr(title, env, sigs)?,
+                class: optional_text(class.as_ref(), env, sigs)?,
+                into: into.clone(),
+            }
+        }
+        StmtKind::WebExists {
+            selector,
+            state,
+            timeout,
+            into,
+        } => {
+            env.insert(into.clone(), Ty::Bool);
+            OpKind::WebExists {
+                selector: text_expr(selector, env, sigs)?,
+                state: *state,
+                timeout: *timeout,
+                into: into.clone(),
+            }
+        }
+        StmtKind::For {
+            first,
+            second,
+            iterable,
+            body,
+            ..
+        } => {
+            let ty = expr_ty(iterable, env, sigs)?;
+            if second.is_some() {
+                if !matches!(ty, Ty::List | Ty::Map | Ty::Any) {
+                    return Err(CheckError::new(
+                        iterable.span(),
+                        "for needs a list or a map",
+                    ));
+                }
+            } else if !matches!(ty, Ty::List | Ty::Any) {
+                return Err(CheckError::new(iterable.span(), "for needs a list"));
+            }
+            let mut body_env = env.clone();
+            body_env.insert(first.clone(), Ty::Any);
+            if let Some(name) = second {
+                body_env.insert(name.clone(), Ty::Any);
+            }
+            let body_ops = lower_stmts(body, &mut body_env, true, in_fn, sigs, returns)?;
+            adopt_new(env, &body_env);
+            OpKind::For {
+                first: first.clone(),
+                second: second.clone(),
+                iterable: lower_expr(iterable)?,
+                body: body_ops,
+            }
+        }
+        StmtKind::Try {
+            body, else_body, ..
+        } => {
+            let mut try_env = env.clone();
+            let body_ops = lower_stmts(body, &mut try_env, in_loop, in_fn, sigs, returns)?;
+            let mut else_env = env.clone();
+            else_env.insert("error".to_owned(), Ty::Map);
+            let else_ops = lower_stmts(else_body, &mut else_env, in_loop, in_fn, sigs, returns)?;
+            merge_try_envs(env, &try_env, &else_env, stmt.span.clone())?;
+            env.insert("error".to_owned(), Ty::Map);
+            OpKind::Try {
+                body: body_ops,
+                else_body: else_ops,
+            }
+        }
     })
 }
 
@@ -660,9 +1016,69 @@ fn merge_envs(
     Ok(())
 }
 
+fn merge_try_envs(
+    env: &mut HashMap<String, Ty>,
+    try_env: &HashMap<String, Ty>,
+    else_env: &HashMap<String, Ty>,
+    span: Span,
+) -> Result<(), CheckError> {
+    let mut names: Vec<_> = try_env.keys().chain(else_env.keys()).cloned().collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        if name == "error" {
+            continue;
+        }
+        let before = env.get(&name).copied();
+        let in_try = try_env.get(&name).copied();
+        let in_else = else_env.get(&name).copied();
+        match (in_try, in_else) {
+            (Some(left), Some(right)) if left == right && before == Some(left) => {}
+            (Some(left), Some(right)) if left == right => {
+                env.insert(name, left);
+            }
+            (Some(left), Some(right)) if left != right => {
+                return Err(CheckError::new(
+                    span,
+                    format!("${name} has different types in the if branches"),
+                ));
+            }
+            (Some(_), None) | (None, Some(_)) if before.is_none() => {
+                env.insert(name, Ty::Any);
+            }
+            (Some(ty), None) | (None, Some(ty)) if before != Some(ty) => {
+                env.insert(name, Ty::Any);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn adopt_new(env: &mut HashMap<String, Ty>, body: &HashMap<String, Ty>) {
     for (name, ty) in body {
         env.insert(name.clone(), *ty);
+    }
+}
+
+fn lower_region(
+    region: &Option<(
+        wand_syntax::Expr,
+        wand_syntax::Expr,
+        wand_syntax::Expr,
+        wand_syntax::Expr,
+    )>,
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<Option<(Expr, Expr, Expr, Expr)>, CheckError> {
+    match region {
+        None => Ok(None),
+        Some((x, y, w, h)) => Ok(Some((
+            number_expr(x, env, sigs)?,
+            number_expr(y, env, sigs)?,
+            number_expr(w, env, sigs)?,
+            number_expr(h, env, sigs)?,
+        ))),
     }
 }
 
@@ -672,6 +1088,14 @@ fn optional_text(
     sigs: &Sigs,
 ) -> Result<Option<Expr>, CheckError> {
     expr.map(|expr| text_expr(expr, env, sigs)).transpose()
+}
+
+fn optional_number(
+    expr: Option<&AstExpr>,
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<Option<Expr>, CheckError> {
+    expr.map(|expr| number_expr(expr, env, sigs)).transpose()
 }
 
 fn text_expr(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Expr, CheckError> {
@@ -754,6 +1178,7 @@ fn expr_ty(expr: &AstExpr, env: &HashMap<String, Ty>, sigs: &Sigs) -> Result<Ty,
             Ok(Ty::Map)
         }
         AstExpr::Now { .. } => Ok(Ty::Str),
+        AstExpr::Builtin { name, args, span } => builtin_ty(name, args, span.clone(), env, sigs),
         AstExpr::Null { .. } => Ok(Ty::Null),
         AstExpr::Call { name, args, span } => {
             let _ = call_args(name, args, span.clone(), env, sigs)?;
@@ -1058,6 +1483,65 @@ fn lower_parts(parts: &[AstPart]) -> Result<Vec<Part>, CheckError> {
     Ok(lowered)
 }
 
+fn builtin_ty(
+    name: &str,
+    args: &[AstExpr],
+    span: Span,
+    env: &HashMap<String, Ty>,
+    sigs: &Sigs,
+) -> Result<Ty, CheckError> {
+    let mut types = Vec::with_capacity(args.len());
+    for arg in args {
+        types.push(expr_ty(arg, env, sigs)?);
+    }
+    let arity = match name {
+        "len" | "keys" | "trim" | "trim_start" | "trim_end" | "lower" | "upper" | "int" | "str" => {
+            1
+        }
+        "has" | "split" | "join" | "contains" | "starts_with" | "ends_with" => 2,
+        "replace" | "substr" => 3,
+        _ => {
+            return Err(CheckError::new(span, format!("unknown function {name}")));
+        }
+    };
+    if types.len() != arity {
+        return Err(CheckError::new(
+            span,
+            format!("{name} expects {arity} arguments"),
+        ));
+    }
+    let known_ty = |index: usize| types.get(index).copied().unwrap_or(Ty::Any);
+    match name {
+        "len" => {
+            if !matches!(known_ty(0), Ty::List | Ty::Map | Ty::Str | Ty::Any) {
+                return Err(CheckError::new(span, "len needs a list, map or string"));
+            }
+            Ok(Ty::Int)
+        }
+        "keys" => {
+            if !matches!(known_ty(0), Ty::Map | Ty::Any) {
+                return Err(CheckError::new(span, "keys needs a map"));
+            }
+            Ok(Ty::List)
+        }
+        "has" => Ok(Ty::Bool),
+        "trim" | "trim_start" | "trim_end" | "lower" | "upper" | "replace" | "substr" => {
+            Ok(Ty::Str)
+        }
+        "split" | "join" => {
+            if name == "split" {
+                Ok(Ty::List)
+            } else {
+                Ok(Ty::Str)
+            }
+        }
+        "contains" | "starts_with" | "ends_with" => Ok(Ty::Bool),
+        "int" => Ok(Ty::Int),
+        "str" => Ok(Ty::Str),
+        _ => Ok(Ty::Any),
+    }
+}
+
 fn known(name: &str, span: Span, env: &HashMap<String, Ty>) -> Result<Ty, CheckError> {
     env.get(name)
         .copied()
@@ -1086,6 +1570,10 @@ fn lower_expr(expr: &AstExpr) -> Result<Expr, CheckError> {
             Expr::Map(lowered)
         }
         AstExpr::Now { .. } => Expr::Now,
+        AstExpr::Builtin { name, args, .. } => Expr::Builtin {
+            name: name.clone(),
+            args: args.iter().map(lower_expr).collect::<Result<Vec<_>, _>>()?,
+        },
         AstExpr::Null { .. } => Expr::Null,
         AstExpr::Call { name, args, .. } => Expr::Call {
             name: name.clone(),
@@ -1154,10 +1642,47 @@ mod tests {
         )
         .unwrap();
         assert!(!checked.needs_windows());
+    }
+
+    #[test]
+    fn v11_builtins_for_try_and_reserved_names() {
+        program("$items = [1]\n$len = len($items)\n").unwrap();
+        let err = program("fn len($x)\nreturn $x\nend\n").unwrap_err();
+        assert!(err.message.contains("not a function name"));
+        let err = program("$n = len(3)\n").unwrap_err();
+        assert!(err.message.contains("len needs"));
+        program("$items = [1]\nfor $item in $items\nbreak\nend\n").unwrap();
+        let err = program("try\nbreak\nelse\nend\n").unwrap_err();
+        assert!(err.message.contains("break is outside a loop"));
+        program("try\n$x = 1\nelse\n$x = 2\nend\nprint $x\n").unwrap();
+        let err = program("try\n$x = 1\nelse\n$x = \"a\"\nend\n").unwrap_err();
+        assert!(err.message.contains("different types"));
+        program("read.json \"a.json\" into $data\nprint $data\n").unwrap();
+        let checked =
+            program("win.exists \"Save\" into $ok\nweb.exists \"#x\" into $ok\n").unwrap();
+        assert!(checked.needs_windows());
+        assert!(checked.needs_browser());
+        let browser = program("web.tabs into $tabs\nweb.tab 0\nweb.frame main\nweb.dialog accept\nweb.upload \"#f\" \"a.txt\"\nweb.download into $path\nprint $tabs\nprint $path\n").unwrap();
+        assert!(browser.needs_browser());
+        let err = program("web.tab \"no\"\n").unwrap_err();
+        assert!(err.message.contains("non-integer"));
         let err = program("if 1\n  log \"x\"\nend\n").unwrap_err();
         assert!(err.message.contains("bool"));
         let err = program("break\n").unwrap_err();
         assert!(err.message.contains("outside a loop"));
+        let ui = program("ui.find \"Save\" into $el\nui.exists \"Save\" into $ok\nui.click $el\nui.list into $els\nprint $el\nprint $ok\nprint $els\n").unwrap();
+        assert!(ui.needs_a11y());
+        assert!(ui.needs_desktop());
+        let err = program("ui.find \"Save\" index=\"x\" into $el\n").unwrap_err();
+        assert!(err.message.contains("non-integer"));
+        let err = program("$text = \"no\"\nappend &$text 1\n").unwrap_err();
+        assert!(err.message.contains("append needs a list"));
+        let err = program("$text = \"no\"\nfor $item in $text\nend\n").unwrap_err();
+        assert!(err.message.contains("for needs a list"));
+        let err = program("$n = 1\nfor $key, $value in $n\nend\n").unwrap_err();
+        assert!(err.message.contains("for needs a list or a map"));
+        let err = program("read.text \"a.txt\" into $text\nprint $missing\n").unwrap_err();
+        assert!(err.message.contains("unknown variable"));
     }
 
     #[test]

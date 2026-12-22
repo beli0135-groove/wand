@@ -4,12 +4,43 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputLayout {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct OutputRect {
     x: i32,
     y: i32,
     width: i32,
     height: i32,
+    scale: f64,
+}
+
+pub fn desktop_outputs() -> Vec<OutputLayout> {
+    compositor_outputs()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, output)| OutputLayout {
+            name: format!("output-{index}"),
+            x: output.x,
+            y: output.y,
+            width: output.width,
+            height: output.height,
+            scale: if output.scale > 0.0 {
+                output.scale
+            } else {
+                1.0
+            },
+        })
+        .collect()
 }
 
 /// Absolute uinput axes need one pixel range that matches the compositor layout.
@@ -76,6 +107,7 @@ fn parse_kscreen(text: &str) -> Option<Vec<OutputRect>> {
             y: output.pos.y,
             width: output.size.width,
             height: output.size.height,
+            scale: output.scale.unwrap_or(1.0),
         })
         .collect::<Vec<_>>();
     if outputs.is_empty() {
@@ -95,6 +127,7 @@ fn parse_sway(text: &str) -> Option<Vec<OutputRect>> {
             y: output.rect.y,
             width: output.rect.width,
             height: output.rect.height,
+            scale: output.scale.unwrap_or(1.0),
         })
         .collect::<Vec<_>>();
     if outputs.is_empty() {
@@ -116,6 +149,7 @@ fn parse_hyprland(text: &str) -> Option<Vec<OutputRect>> {
                 y: output.y,
                 width: if swapped { output.height } else { output.width },
                 height: if swapped { output.width } else { output.height },
+                scale: output.scale.unwrap_or(1.0),
             }
         })
         .collect::<Vec<_>>();
@@ -159,6 +193,7 @@ fn parse_xrandr_geom(geom: &str) -> Option<OutputRect> {
         y: y.parse().ok()?,
         width: width.parse().ok()?,
         height: height.parse().ok()?,
+        scale: 1.0,
     })
 }
 
@@ -211,6 +246,8 @@ struct KscreenOutput {
     enabled: bool,
     pos: Point,
     size: Size,
+    #[serde(default)]
+    scale: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +266,8 @@ struct Size {
 struct SwayOutput {
     active: bool,
     rect: SwayRect,
+    #[serde(default)]
+    scale: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +287,8 @@ struct HyprOutput {
     transform: i32,
     #[serde(default)]
     disabled: bool,
+    #[serde(default)]
+    scale: Option<f64>,
 }
 
 #[cfg(test)]
@@ -324,12 +365,14 @@ DP-2 disconnected (normal left inverted right x axis y axis)
                 y: 0,
                 width: 1080,
                 height: 1920,
+                scale: 1.0,
             },
             OutputRect {
                 x: 0,
                 y: 0,
                 width: 1920,
                 height: 1080,
+                scale: 1.0,
             },
         ];
         assert_eq!(bounding_size(&outputs), Some((3000, 1920)));
@@ -340,6 +383,7 @@ DP-2 disconnected (normal left inverted right x axis y axis)
                 y: 0,
                 width: 0,
                 height: 1080,
+                scale: 1.0,
             }])
             .is_none()
         );

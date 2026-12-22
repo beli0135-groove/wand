@@ -6,7 +6,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::{WindowControl, WindowError, WindowInfo, WindowTarget};
+use crate::{Rect, WindowControl, WindowError, WindowInfo, WindowTarget};
 
 pub struct EwmhWindow {
     conn: RustConnection,
@@ -20,6 +20,10 @@ pub struct EwmhWindow {
     net_close: Atom,
     net_wm_state: Atom,
     net_wm_state_hidden: Atom,
+    net_wm_state_max_vert: Atom,
+    net_wm_state_max_horz: Atom,
+    net_wm_desktop: Atom,
+    net_moveresize: Atom,
 }
 
 impl EwmhWindow {
@@ -47,6 +51,10 @@ impl EwmhWindow {
         let net_close = intern(&conn, b"_NET_CLOSE_WINDOW")?;
         let net_wm_state = intern(&conn, b"_NET_WM_STATE")?;
         let net_wm_state_hidden = intern(&conn, b"_NET_WM_STATE_HIDDEN")?;
+        let net_wm_state_max_vert = intern(&conn, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        let net_wm_state_max_horz = intern(&conn, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let net_wm_desktop = intern(&conn, b"_NET_WM_DESKTOP")?;
+        let net_moveresize = intern(&conn, b"_NET_MOVERESIZE_WINDOW")?;
         Ok(Self {
             conn,
             root,
@@ -59,6 +67,10 @@ impl EwmhWindow {
             net_close,
             net_wm_state,
             net_wm_state_hidden,
+            net_wm_state_max_vert,
+            net_wm_state_max_horz,
+            net_wm_desktop,
+            net_moveresize,
         })
     }
 
@@ -82,11 +94,28 @@ impl EwmhWindow {
             .and_then(|values| values.first().copied())
             .and_then(|pid| i32::try_from(pid).ok())
             .unwrap_or(0);
+        let geometry = self.geometry(id).ok();
+        let states = self.property_u32(id, self.net_wm_state).unwrap_or_default();
+        let focused = self.active_id().ok().flatten() == Some(id);
+        let workspace = self
+            .property_u32(id, self.net_wm_desktop)
+            .ok()
+            .and_then(|values| values.first().copied())
+            .map(|desk| desk.to_string());
         Ok(WindowInfo {
             title,
             class,
             pid,
             handle: id.to_string(),
+            geometry,
+            focused: Some(focused),
+            minimized: Some(states.contains(&self.net_wm_state_hidden)),
+            maximized: Some(
+                states.contains(&self.net_wm_state_max_vert)
+                    && states.contains(&self.net_wm_state_max_horz),
+            ),
+            workspace,
+            tiled: None,
         })
     }
 
@@ -129,6 +158,27 @@ impl EwmhWindow {
             .reply()
             .map_err(|err| WindowError::new(err.to_string()))?;
         Ok(reply.value32().into_iter().flatten().collect())
+    }
+
+    fn geometry(&self, window: u32) -> Result<Rect, WindowError> {
+        let geo = self
+            .conn
+            .get_geometry(window)
+            .map_err(|err| WindowError::new(err.to_string()))?
+            .reply()
+            .map_err(|err| WindowError::new(err.to_string()))?;
+        let translated = self
+            .conn
+            .translate_coordinates(window, self.root, 0, 0)
+            .map_err(|err| WindowError::new(err.to_string()))?
+            .reply()
+            .map_err(|err| WindowError::new(err.to_string()))?;
+        Ok(Rect {
+            x: i32::from(translated.dst_x),
+            y: i32::from(translated.dst_y),
+            w: i32::from(geo.width),
+            h: i32::from(geo.height),
+        })
     }
 
     fn active_id(&self) -> Result<Option<u32>, WindowError> {
@@ -248,6 +298,46 @@ impl WindowControl for EwmhWindow {
             [1, self.net_wm_state_hidden, 0, 0, 0],
         )
     }
+
+    async fn move_to(&mut self, target: &WindowTarget, x: i32, y: i32) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        let geo = self.geometry(window)?;
+        self.moveresize(window, x, y, geo.w, geo.h)
+    }
+
+    async fn resize(&mut self, target: &WindowTarget, w: i32, h: i32) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        let geo = self.geometry(window)?;
+        self.moveresize(window, geo.x, geo.y, w, h)
+    }
+
+    async fn maximize(&mut self, target: &WindowTarget, on: bool) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        let action = if on { 1 } else { 0 };
+        self.client_message(
+            window,
+            self.net_wm_state,
+            [
+                action,
+                self.net_wm_state_max_vert,
+                self.net_wm_state_max_horz,
+                1,
+                0,
+            ],
+        )
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        let window = self.x_id(target).await?;
+        let desk: u32 = workspace
+            .parse()
+            .map_err(|_| WindowError::new("workspace expects a desktop index"))?;
+        self.client_message(window, self.net_wm_desktop, [desk, 1, 0, 0, 0])
+    }
 }
 
 impl EwmhWindow {
@@ -263,6 +353,15 @@ impl EwmhWindow {
         info.handle
             .parse()
             .map_err(|_| WindowError::new("window handle is not an X id"))
+    }
+
+    fn moveresize(&self, window: u32, x: i32, y: i32, w: i32, h: i32) -> Result<(), WindowError> {
+        let flags = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        self.client_message(
+            window,
+            self.net_moveresize,
+            [flags, x as u32, y as u32, w as u32, h as u32],
+        )
     }
 
     fn client_message(&self, window: u32, atom: Atom, data: [u32; 5]) -> Result<(), WindowError> {

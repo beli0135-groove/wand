@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{WindowControl, WindowError, WindowInfo, WindowTarget};
+use crate::{Rect, WindowControl, WindowError, WindowInfo, WindowTarget};
 
 pub trait Runner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<String, WindowError>;
@@ -94,7 +94,7 @@ impl<R: Runner> SwayWindow<R> {
         let value = serde_json::from_str::<Value>(&text)
             .map_err(|err| WindowError::new(format!("sway returned {text}: {err}")))?;
         let mut windows = Vec::new();
-        walk_sway(&value, &mut windows);
+        walk_sway(&value, &mut windows, None, false);
         Ok(windows)
     }
 }
@@ -168,6 +168,66 @@ impl<R: Runner> WindowControl for SwayWindow<R> {
         )?;
         Ok(())
     }
+
+    async fn move_to(&mut self, target: &WindowTarget, x: i32, y: i32) -> Result<(), WindowError> {
+        let info = self.info_of(target).await?;
+        if info.tiled == Some(true) {
+            return Err(WindowError::new("window is tiled; float it first"));
+        }
+        self.runner.run(
+            "swaymsg",
+            &[
+                &format!("[con_id={}]", info.handle),
+                "move",
+                "position",
+                &x.to_string(),
+                &y.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    async fn resize(&mut self, target: &WindowTarget, w: i32, h: i32) -> Result<(), WindowError> {
+        let info = self.info_of(target).await?;
+        if info.tiled == Some(true) {
+            return Err(WindowError::new("window is tiled; float it first"));
+        }
+        self.runner.run(
+            "swaymsg",
+            &[
+                &format!("[con_id={}]", info.handle),
+                "resize",
+                "set",
+                &w.to_string(),
+                &h.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    async fn maximize(&mut self, _target: &WindowTarget, _on: bool) -> Result<(), WindowError> {
+        Err(WindowError::new("win.maximize is not supported on Sway"))
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        let id = self.con_id(target).await?;
+        self.runner.run(
+            "swaymsg",
+            &[
+                &format!("[con_id={id}]"),
+                "move",
+                "container",
+                "to",
+                "workspace",
+                workspace,
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 impl<R: Runner> SwayWindow<R> {
@@ -177,11 +237,28 @@ impl<R: Runner> SwayWindow<R> {
             WindowTarget::Title(title) => Ok(self.find(title, None, None).await?.handle),
         }
     }
+
+    async fn info_of(&mut self, target: &WindowTarget) -> Result<WindowInfo, WindowError> {
+        match target {
+            WindowTarget::Handle(handle) => self
+                .tree()?
+                .into_iter()
+                .find(|window| window.handle == *handle)
+                .ok_or_else(|| WindowError::new("no window to control")),
+            WindowTarget::Title(title) => self.find(title, None, None).await,
+        }
+    }
 }
 
-fn walk_sway(value: &Value, out: &mut Vec<WindowInfo>) {
-    let focused = value.get("focused").and_then(|v| v.as_bool()) == Some(true);
+fn walk_sway(value: &Value, out: &mut Vec<WindowInfo>, workspace: Option<&str>, floating: bool) {
+    let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let workspace = if kind == "workspace" {
+        Some(name)
+    } else {
+        workspace
+    };
+    let focused = value.get("focused").and_then(|v| v.as_bool()) == Some(true);
     let app = value
         .get("app_id")
         .or_else(|| {
@@ -192,6 +269,19 @@ fn walk_sway(value: &Value, out: &mut Vec<WindowInfo>) {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if value.get("app_id").is_some() || value.get("window_properties").is_some() {
+        let geometry = value.get("rect").and_then(|rect| {
+            Some(Rect {
+                x: rect.get("x")?.as_i64()? as i32,
+                y: rect.get("y")?.as_i64()? as i32,
+                w: rect.get("width")?.as_i64()? as i32,
+                h: rect.get("height")?.as_i64()? as i32,
+            })
+        });
+        let fullscreen = value
+            .get("fullscreen_mode")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            > 0;
         out.push(WindowInfo {
             title: name.to_owned(),
             class: if focused {
@@ -205,13 +295,22 @@ fn walk_sway(value: &Value, out: &mut Vec<WindowInfo>) {
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
                 .to_string(),
+            geometry,
+            focused: Some(focused),
+            minimized: Some(workspace == Some("__i3_scratch")),
+            maximized: Some(fullscreen),
+            workspace: workspace.map(str::to_owned),
+            tiled: Some(!floating),
         });
     }
-    for key in ["nodes", "floating_nodes"] {
-        if let Some(nodes) = value.get(key).and_then(|v| v.as_array()) {
-            for node in nodes {
-                walk_sway(node, out);
-            }
+    if let Some(nodes) = value.get("nodes").and_then(|v| v.as_array()) {
+        for node in nodes {
+            walk_sway(node, out, workspace, false);
+        }
+    }
+    if let Some(nodes) = value.get("floating_nodes").and_then(|v| v.as_array()) {
+        for node in nodes {
+            walk_sway(node, out, workspace, true);
         }
     }
 }
@@ -305,6 +404,61 @@ impl<R: Runner> WindowControl for HyprlandWindow<R> {
         )?;
         Ok(())
     }
+
+    async fn move_to(&mut self, target: &WindowTarget, x: i32, y: i32) -> Result<(), WindowError> {
+        let info = self.info_of(target).await?;
+        if info.tiled == Some(true) {
+            return Err(WindowError::new("window is tiled; float it first"));
+        }
+        self.runner.run(
+            "hyprctl",
+            &[
+                "dispatch",
+                "movewindowpixel",
+                &format!("exact {x} {y},address:{}", info.handle),
+            ],
+        )?;
+        Ok(())
+    }
+
+    async fn resize(&mut self, target: &WindowTarget, w: i32, h: i32) -> Result<(), WindowError> {
+        let info = self.info_of(target).await?;
+        if info.tiled == Some(true) {
+            return Err(WindowError::new("window is tiled; float it first"));
+        }
+        self.runner.run(
+            "hyprctl",
+            &[
+                "dispatch",
+                "resizewindowpixel",
+                &format!("exact {w} {h},address:{}", info.handle),
+            ],
+        )?;
+        Ok(())
+    }
+
+    async fn maximize(&mut self, _target: &WindowTarget, _on: bool) -> Result<(), WindowError> {
+        Err(WindowError::new(
+            "win.maximize is not supported on Hyprland",
+        ))
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        let address = self.address(target).await?;
+        self.runner.run(
+            "hyprctl",
+            &[
+                "dispatch",
+                "movetoworkspacesilent",
+                &format!("{workspace},address:{address}"),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 impl<R: Runner> HyprlandWindow<R> {
@@ -314,10 +468,43 @@ impl<R: Runner> HyprlandWindow<R> {
             WindowTarget::Title(title) => Ok(self.find(title, None, None).await?.handle),
         }
     }
+
+    async fn info_of(&mut self, target: &WindowTarget) -> Result<WindowInfo, WindowError> {
+        match target {
+            WindowTarget::Handle(handle) => self
+                .clients()?
+                .into_iter()
+                .find(|window| window.handle == *handle)
+                .ok_or_else(|| WindowError::new("no window to control")),
+            WindowTarget::Title(title) => self.find(title, None, None).await,
+        }
+    }
 }
 
 fn hypr_window(value: &Value) -> Option<WindowInfo> {
     let address = value.get("address")?.as_str()?.to_owned();
+    let geometry = match (
+        value.get("at").and_then(|v| v.as_array()),
+        value.get("size").and_then(|v| v.as_array()),
+    ) {
+        (Some(at), Some(size)) if at.len() >= 2 && size.len() >= 2 => Some(Rect {
+            x: at[0].as_i64().unwrap_or(0) as i32,
+            y: at[1].as_i64().unwrap_or(0) as i32,
+            w: size[0].as_i64().unwrap_or(0) as i32,
+            h: size[1].as_i64().unwrap_or(0) as i32,
+        }),
+        _ => None,
+    };
+    let workspace = value.get("workspace").and_then(|ws| {
+        ws.get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                ws.get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|id| id.to_string())
+            })
+    });
     Some(WindowInfo {
         title: value
             .get("title")
@@ -331,6 +518,26 @@ fn hypr_window(value: &Value) -> Option<WindowInfo> {
             .to_owned(),
         pid: value.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         handle: address,
+        geometry,
+        focused: value
+            .get("focusHistoryID")
+            .and_then(|v| v.as_i64())
+            .map(|id| id == 0),
+        minimized: Some(workspace.as_deref() == Some("special:minimized")),
+        maximized: value
+            .get("fullscreen")
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                value
+                    .get("fullscreen")
+                    .and_then(|v| v.as_i64())
+                    .map(|mode| mode != 0)
+            }),
+        workspace,
+        tiled: value
+            .get("floating")
+            .and_then(|v| v.as_bool())
+            .map(|floating| !floating),
     })
 }
 
@@ -378,6 +585,24 @@ impl<R: Runner> GnomeWindow<R> {
             .iter()
             .filter_map(|item| {
                 let id = item.get("id").and_then(|v| v.as_i64())?;
+                let geometry = match (
+                    item.get("x").and_then(|v| v.as_i64()),
+                    item.get("y").and_then(|v| v.as_i64()),
+                    item.get("width")
+                        .or_else(|| item.get("w"))
+                        .and_then(|v| v.as_i64()),
+                    item.get("height")
+                        .or_else(|| item.get("h"))
+                        .and_then(|v| v.as_i64()),
+                ) {
+                    (Some(x), Some(y), Some(w), Some(h)) => Some(Rect {
+                        x: x as i32,
+                        y: y as i32,
+                        w: w as i32,
+                        h: h as i32,
+                    }),
+                    _ => None,
+                };
                 Some(WindowInfo {
                     title: item
                         .get("title")
@@ -391,6 +616,15 @@ impl<R: Runner> GnomeWindow<R> {
                         .to_owned(),
                     pid: item.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                     handle: id.to_string(),
+                    geometry,
+                    focused: item.get("focus").and_then(|v| v.as_bool()),
+                    minimized: item.get("minimized").and_then(|v| v.as_bool()),
+                    maximized: item.get("maximized").and_then(|v| v.as_bool()),
+                    workspace: item.get("workspace").map(|value| match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    }),
+                    tiled: None,
                 })
             })
             .collect())
@@ -463,6 +697,47 @@ impl<R: Runner> WindowControl for GnomeWindow<R> {
     async fn minimize(&mut self, target: &WindowTarget) -> Result<(), WindowError> {
         let id = self.gnome_id(target).await?;
         self.call("Minimize", Some(&id))?;
+        Ok(())
+    }
+
+    async fn move_to(
+        &mut self,
+        _target: &WindowTarget,
+        _x: i32,
+        _y: i32,
+    ) -> Result<(), WindowError> {
+        Err(WindowError::new(
+            "win.move is not supported on GNOME Wayland",
+        ))
+    }
+
+    async fn resize(
+        &mut self,
+        _target: &WindowTarget,
+        _w: i32,
+        _h: i32,
+    ) -> Result<(), WindowError> {
+        Err(WindowError::new(
+            "win.resize is not supported on GNOME Wayland",
+        ))
+    }
+
+    async fn maximize(&mut self, target: &WindowTarget, on: bool) -> Result<(), WindowError> {
+        let id = self.gnome_id(target).await?;
+        let method = if on { "Maximize" } else { "Unmaximize" };
+        self.call(method, Some(&id))
+            .map_err(|_| WindowError::new("win.maximize is not supported on GNOME Wayland"))?;
+        Ok(())
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        let id = self.gnome_id(target).await?;
+        self.call("MoveToWorkspace", Some(&format!("{id} {workspace}")))
+            .map_err(|_| WindowError::new("win.workspace is not supported on GNOME Wayland"))?;
         Ok(())
     }
 }
@@ -573,6 +848,83 @@ mod tests {
             hypr.minimize(&WindowTarget::Handle("0xabc".to_owned()))
                 .await
                 .expect("hypr minimize");
+        });
+    }
+
+    #[test]
+    fn fixtures_read_geometry_and_refuse_tiled_or_unsupported_placement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let gnome_json = r#"[{"id":7,"title":"Notes","wm_class":"notes","pid":4,"x":10,"y":20,"width":300,"height":200,"focus":true,"minimized":false,"maximized":true,"workspace":1}]"#;
+            let mut gnome = GnomeWindow::from_runner(Fixture {
+                next: vec![Ok(gnome_json.to_owned()), Ok(gnome_json.to_owned())],
+                calls: Vec::new(),
+            });
+            let found = gnome.find("Notes", None, None).await.expect("gnome find");
+            assert_eq!(
+                found.geometry,
+                Some(Rect {
+                    x: 10,
+                    y: 20,
+                    w: 300,
+                    h: 200
+                })
+            );
+            assert_eq!(found.focused, Some(true));
+            assert_eq!(found.maximized, Some(true));
+            let err = gnome
+                .move_to(&WindowTarget::Handle("7".to_owned()), 1, 2)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("GNOME Wayland"));
+
+            let tree = r#"{"id":1,"name":"root","nodes":[{"id":2,"name":"1","type":"workspace","nodes":[{"id":10,"name":"Notes","app_id":"notes","pid":4,"focused":true,"rect":{"x":8,"y":9,"width":100,"height":50},"nodes":[]}]}]}"#;
+            let mut sway = SwayWindow::from_runner(Fixture {
+                next: vec![Ok(tree.to_owned()), Ok(tree.to_owned())],
+                calls: Vec::new(),
+            });
+            let found = sway.find("Notes", None, None).await.expect("sway find");
+            assert_eq!(
+                found.geometry,
+                Some(Rect {
+                    x: 8,
+                    y: 9,
+                    w: 100,
+                    h: 50
+                })
+            );
+            assert_eq!(found.tiled, Some(true));
+            let err = sway
+                .move_to(&WindowTarget::Handle("10".to_owned()), 1, 2)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("tiled"));
+            let err = sway
+                .maximize(&WindowTarget::Handle("10".to_owned()), true)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("Sway"));
+
+            let clients = r#"[{"address":"0xabc","title":"Notes","class":"notes","pid":4,"at":[4,5],"size":[80,40],"floating":true,"fullscreen":false,"workspace":{"name":"2"}}]"#;
+            let mut hypr = HyprlandWindow::from_runner(Fixture {
+                next: vec![Ok(clients.to_owned())],
+                calls: Vec::new(),
+            });
+            let found = hypr.find("Notes", None, None).await.expect("hypr find");
+            assert_eq!(
+                found.geometry,
+                Some(Rect {
+                    x: 4,
+                    y: 5,
+                    w: 80,
+                    h: 40
+                })
+            );
+            assert_eq!(found.workspace.as_deref(), Some("2"));
+            assert_eq!(found.tiled, Some(false));
         });
     }
 

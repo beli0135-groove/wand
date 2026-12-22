@@ -1,0 +1,7 @@
+read.text "note.txt" into $text
+read.lines "note.txt" into $lines
+read.json "data.json" into $data
+read.json "data.json" into $strict floats=error
+read.csv "rows.csv" into $rows
+parse.json $text into $parsed
+print $text

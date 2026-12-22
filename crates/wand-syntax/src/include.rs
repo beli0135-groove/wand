@@ -435,6 +435,48 @@ fn rewrite_kind(
         StmtKind::Import { path } => StmtKind::Import { path: path.clone() },
         StmtKind::WebClose => StmtKind::WebClose,
         StmtKind::WebBringToFront => StmtKind::WebBringToFront,
+        StmtKind::WebTabs { into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WebTabs {
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::WebTab(tab) => StmtKind::WebTab(match tab {
+            crate::WebTab::Index(index) => crate::WebTab::Index(rewrite_expr(index, map, shadow)),
+            crate::WebTab::Title(title) => crate::WebTab::Title(rewrite_expr(title, map, shadow)),
+            crate::WebTab::Url(url) => crate::WebTab::Url(rewrite_expr(url, map, shadow)),
+            crate::WebTab::New(url) => crate::WebTab::New(rewrite_expr(url, map, shadow)),
+            crate::WebTab::Close => crate::WebTab::Close,
+        }),
+        StmtKind::WebFrame { main, selector } => StmtKind::WebFrame {
+            main: *main,
+            selector: selector
+                .as_ref()
+                .map(|expr| rewrite_expr(expr, map, shadow)),
+        },
+        StmtKind::WebDialog { accept, prompt } => StmtKind::WebDialog {
+            accept: *accept,
+            prompt: prompt.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+        },
+        StmtKind::WebUpload { selector, paths } => StmtKind::WebUpload {
+            selector: rewrite_expr(selector, map, shadow),
+            paths: paths
+                .iter()
+                .map(|path| rewrite_expr(path, map, shadow))
+                .collect(),
+        },
+        StmtKind::WebDownload { dir, timeout, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WebDownload {
+                dir: dir.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+                timeout: *timeout,
+                into: renamed(into, map, shadow),
+            }
+        }
         StmtKind::WinGuardOff => StmtKind::WinGuardOff,
         StmtKind::KbKey { key } => StmtKind::KbKey { key: key.clone() },
         StmtKind::KbHotkey { combo } => StmtKind::KbHotkey {
@@ -519,6 +561,7 @@ fn rewrite_kind(
             StmtKind::WebEval(crate::WebEval {
                 source: rewrite_expr(&eval.source, map, shadow),
                 into: eval.into.as_ref().map(|name| renamed(name, map, shadow)),
+                json: eval.json,
             })
         }
         StmtKind::WebMove(mv) => StmtKind::WebMove(crate::WebMove {
@@ -560,24 +603,40 @@ fn rewrite_kind(
         StmtKind::MouseUp(hold) => StmtKind::MouseUp(*hold),
         StmtKind::Shell {
             lines,
+            into,
+            status,
             end_trailing,
-        } => StmtKind::Shell {
-            lines: lines
-                .iter()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .map(|part| match part {
-                            crate::Part::Group(inner) => {
-                                crate::Part::Group(Box::new(rewrite_expr(inner, map, shadow)))
-                            }
-                            other => other.clone(),
-                        })
-                        .collect()
-                })
-                .collect(),
-            end_trailing: end_trailing.clone(),
-        },
+        } => {
+            if let Some(name) = into
+                && !map.contains_key(name)
+            {
+                shadow.insert(name.clone());
+            }
+            if let Some(name) = status
+                && !map.contains_key(name)
+            {
+                shadow.insert(name.clone());
+            }
+            StmtKind::Shell {
+                lines: lines
+                    .iter()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|part| match part {
+                                crate::Part::Group(inner) => {
+                                    crate::Part::Group(Box::new(rewrite_expr(inner, map, shadow)))
+                                }
+                                other => other.clone(),
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                into: into.as_ref().map(|name| renamed(name, map, shadow)),
+                status: status.as_ref().map(|name| renamed(name, map, shadow)),
+                end_trailing: end_trailing.clone(),
+            }
+        }
         StmtKind::KbType(typed) => StmtKind::KbType(crate::KbType {
             text: rewrite_expr(&typed.text, map, shadow),
             delay: typed.delay,
@@ -664,11 +723,319 @@ fn rewrite_kind(
         StmtKind::WinMinimize { target } => StmtKind::WinMinimize {
             target: rewrite_expr(target, map, shadow),
         },
+        StmtKind::WinMove { target, x, y } => StmtKind::WinMove {
+            target: rewrite_expr(target, map, shadow),
+            x: rewrite_expr(x, map, shadow),
+            y: rewrite_expr(y, map, shadow),
+        },
+        StmtKind::WinResize { target, w, h } => StmtKind::WinResize {
+            target: rewrite_expr(target, map, shadow),
+            w: rewrite_expr(w, map, shadow),
+            h: rewrite_expr(h, map, shadow),
+        },
+        StmtKind::WinMaximize { target, on } => StmtKind::WinMaximize {
+            target: rewrite_expr(target, map, shadow),
+            on: *on,
+        },
+        StmtKind::WinWorkspace { target, workspace } => StmtKind::WinWorkspace {
+            target: rewrite_expr(target, map, shadow),
+            workspace: rewrite_expr(workspace, map, shadow),
+        },
+        StmtKind::ScreenShot { path, region } => StmtKind::ScreenShot {
+            path: rewrite_expr(path, map, shadow),
+            region: rewrite_region(region, map, shadow),
+        },
+        StmtKind::ScreenPixel { x, y, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ScreenPixel {
+                x: rewrite_expr(x, map, shadow),
+                y: rewrite_expr(y, map, shadow),
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::ScreenFind {
+            path,
+            region,
+            threshold,
+            timeout,
+            exact,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ScreenFind {
+                path: rewrite_expr(path, map, shadow),
+                region: rewrite_region(region, map, shadow),
+                threshold: *threshold,
+                timeout: *timeout,
+                exact: *exact,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::UiFind {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::UiFind {
+                name: rewrite_expr(name, map, shadow),
+                role: rewrite_opt(role, map, shadow),
+                app: rewrite_opt(app, map, shadow),
+                index: rewrite_opt(index, map, shadow),
+                exact: *exact,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::UiExists {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::UiExists {
+                name: rewrite_expr(name, map, shadow),
+                role: rewrite_opt(role, map, shadow),
+                app: rewrite_opt(app, map, shadow),
+                index: rewrite_opt(index, map, shadow),
+                exact: *exact,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::UiWait {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            timeout,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::UiWait {
+                name: rewrite_expr(name, map, shadow),
+                role: rewrite_opt(role, map, shadow),
+                app: rewrite_opt(app, map, shadow),
+                index: rewrite_opt(index, map, shadow),
+                exact: *exact,
+                timeout: *timeout,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::UiClick {
+            target,
+            role,
+            app,
+            index,
+            exact,
+            via,
+        } => StmtKind::UiClick {
+            target: rewrite_expr(target, map, shadow),
+            role: rewrite_opt(role, map, shadow),
+            app: rewrite_opt(app, map, shadow),
+            index: rewrite_opt(index, map, shadow),
+            exact: *exact,
+            via: *via,
+        },
+        StmtKind::UiType {
+            name,
+            text,
+            role,
+            app,
+            index,
+            exact,
+        } => StmtKind::UiType {
+            name: rewrite_expr(name, map, shadow),
+            text: rewrite_expr(text, map, shadow),
+            role: rewrite_opt(role, map, shadow),
+            app: rewrite_opt(app, map, shadow),
+            index: rewrite_opt(index, map, shadow),
+            exact: *exact,
+        },
+        StmtKind::UiRead {
+            name,
+            role,
+            app,
+            index,
+            exact,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::UiRead {
+                name: rewrite_expr(name, map, shadow),
+                role: rewrite_opt(role, map, shadow),
+                app: rewrite_opt(app, map, shadow),
+                index: rewrite_opt(index, map, shadow),
+                exact: *exact,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::UiList { app, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::UiList {
+                app: rewrite_opt(app, map, shadow),
+                into: renamed(into, map, shadow),
+            }
+        }
         StmtKind::WinGuard(guard) => StmtKind::WinGuard(crate::WinGuard {
             target: rewrite_expr(&guard.target, map, shadow),
             mode: guard.mode,
             timeout: guard.timeout,
         }),
+        StmtKind::ReadText { path, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ReadText {
+                path: rewrite_expr(path, map, shadow),
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::ReadLines { path, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ReadLines {
+                path: rewrite_expr(path, map, shadow),
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::ReadJson {
+            path,
+            into,
+            floats_error,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ReadJson {
+                path: rewrite_expr(path, map, shadow),
+                into: renamed(into, map, shadow),
+                floats_error: *floats_error,
+            }
+        }
+        StmtKind::ReadCsv {
+            path,
+            into,
+            header,
+            delimiter,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ReadCsv {
+                path: rewrite_expr(path, map, shadow),
+                into: renamed(into, map, shadow),
+                header: *header,
+                delimiter: *delimiter,
+            }
+        }
+        StmtKind::ParseJson {
+            text,
+            into,
+            floats_error,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::ParseJson {
+                text: rewrite_expr(text, map, shadow),
+                into: renamed(into, map, shadow),
+                floats_error: *floats_error,
+            }
+        }
+        StmtKind::Append { list, value } => StmtKind::Append {
+            list: renamed(list, map, shadow),
+            value: rewrite_expr(value, map, shadow),
+        },
+        StmtKind::WinExists { title, class, into } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WinExists {
+                title: rewrite_expr(title, map, shadow),
+                class: class.as_ref().map(|expr| rewrite_expr(expr, map, shadow)),
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::WebExists {
+            selector,
+            state,
+            timeout,
+            into,
+        } => {
+            if !map.contains_key(into) {
+                shadow.insert(into.clone());
+            }
+            StmtKind::WebExists {
+                selector: rewrite_expr(selector, map, shadow),
+                state: *state,
+                timeout: *timeout,
+                into: renamed(into, map, shadow),
+            }
+        }
+        StmtKind::For {
+            first,
+            second,
+            iterable,
+            body,
+            end_leading,
+            end_trailing,
+        } => {
+            let iterable = rewrite_expr(iterable, map, shadow);
+            let mut body_shadow = shadow.clone();
+            body_shadow.insert(first.clone());
+            if let Some(name) = second {
+                body_shadow.insert(name.clone());
+            }
+            StmtKind::For {
+                first: first.clone(),
+                second: second.clone(),
+                iterable,
+                body: rewrite_stmts(body, map, &mut body_shadow),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
+        StmtKind::Try {
+            body,
+            else_body,
+            else_leading,
+            else_trailing,
+            end_leading,
+            end_trailing,
+        } => {
+            let mut try_shadow = shadow.clone();
+            let mut else_shadow = shadow.clone();
+            else_shadow.insert("error".to_owned());
+            StmtKind::Try {
+                body: rewrite_stmts(body, map, &mut try_shadow),
+                else_body: rewrite_stmts(else_body, map, &mut else_shadow),
+                else_leading: else_leading.clone(),
+                else_trailing: else_trailing.clone(),
+                end_leading: end_leading.clone(),
+                end_trailing: end_trailing.clone(),
+            }
+        }
     }
 }
 
@@ -746,8 +1113,39 @@ fn rewrite_expr(expr: &Expr, map: &HashMap<String, String>, shadow: &HashSet<Str
                 .map(|arg| rewrite_expr(arg, map, shadow))
                 .collect(),
         },
+        Expr::Builtin { span, name, args } => Expr::Builtin {
+            span: span.clone(),
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expr(arg, map, shadow))
+                .collect(),
+        },
         other => other.clone(),
     }
+}
+
+fn rewrite_opt(
+    expr: &Option<Expr>,
+    map: &HashMap<String, String>,
+    shadow: &HashSet<String>,
+) -> Option<Expr> {
+    expr.as_ref().map(|expr| rewrite_expr(expr, map, shadow))
+}
+
+fn rewrite_region(
+    region: &Option<(Expr, Expr, Expr, Expr)>,
+    map: &HashMap<String, String>,
+    shadow: &HashSet<String>,
+) -> Option<(Expr, Expr, Expr, Expr)> {
+    region.as_ref().map(|(x, y, w, h)| {
+        (
+            rewrite_expr(x, map, shadow),
+            rewrite_expr(y, map, shadow),
+            rewrite_expr(w, map, shadow),
+            rewrite_expr(h, map, shadow),
+        )
+    })
 }
 
 fn collect(script: &Script) -> Vec<(Span, String)> {
@@ -768,8 +1166,16 @@ fn collect_stmts(stmts: &[Stmt], found: &mut Vec<(Span, String)>) {
                 collect_stmts(then_body, found);
                 collect_stmts(else_body, found);
             }
-            StmtKind::RepeatCount { body, .. } | StmtKind::RepeatWhile { body, .. } => {
+            StmtKind::RepeatCount { body, .. }
+            | StmtKind::RepeatWhile { body, .. }
+            | StmtKind::For { body, .. } => {
                 collect_stmts(body, found);
+            }
+            StmtKind::Try {
+                body, else_body, ..
+            } => {
+                collect_stmts(body, found);
+                collect_stmts(else_body, found);
             }
             StmtKind::Fn { body, .. } => collect_stmts(body, found),
             _ => {}

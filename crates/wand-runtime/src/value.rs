@@ -199,6 +199,13 @@ pub fn eval(
             span.clone(),
             "call is not evaluated here",
         )),
+        Expr::Builtin { name, args } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(eval(arg, vars, env, span, source)?);
+            }
+            apply_builtin(name, &values, span)
+        }
         Expr::Var(name) => vars
             .get(name)
             .cloned()
@@ -284,6 +291,147 @@ pub fn eval(
             }
         }
         Expr::Binary { op, left, right } => binary(*op, left, right, vars, env, span, source),
+    }
+}
+
+pub fn apply_builtin(name: &str, args: &[Value], span: &Span) -> Result<Value, RuntimeError> {
+    let text = |index: usize| -> Result<String, RuntimeError> {
+        match args.get(index) {
+            Some(Value::Str(value)) => Ok(value.clone()),
+            Some(value) => Ok(value.as_text()),
+            None => Err(RuntimeError::new(
+                span.clone(),
+                format!("{name} expects more arguments"),
+            )),
+        }
+    };
+    let need_str = |index: usize| -> Result<&str, RuntimeError> {
+        match args.get(index) {
+            Some(Value::Str(value)) => Ok(value),
+            Some(_) => Err(RuntimeError::new(
+                span.clone(),
+                format!("{name} needs a string"),
+            )),
+            None => Err(RuntimeError::new(
+                span.clone(),
+                format!("{name} expects more arguments"),
+            )),
+        }
+    };
+    match name {
+        "len" => match args.first() {
+            Some(Value::List(items)) => Ok(Value::Int(items.len() as i64)),
+            Some(Value::Map(map)) => Ok(Value::Int(map.len() as i64)),
+            Some(Value::Str(text)) => Ok(Value::Int(text.chars().count() as i64)),
+            _ => Err(RuntimeError::new(
+                span.clone(),
+                "len needs a list, map or string",
+            )),
+        },
+        "keys" => match args.first() {
+            Some(Value::Map(map)) => Ok(Value::List(map.keys().cloned().map(Value::Str).collect())),
+            _ => Err(RuntimeError::new(span.clone(), "keys needs a map")),
+        },
+        "has" => match (args.first(), args.get(1)) {
+            (Some(Value::Map(map)), Some(key)) => Ok(Value::Bool(map.contains_key(&key.as_text()))),
+            (Some(Value::List(items)), Some(value)) => Ok(Value::Bool(items.contains(value))),
+            _ => Err(RuntimeError::new(span.clone(), "has needs a map or a list")),
+        },
+        "trim" => Ok(Value::Str(need_str(0)?.trim().to_owned())),
+        "trim_start" => Ok(Value::Str(need_str(0)?.trim_start().to_owned())),
+        "trim_end" => Ok(Value::Str(need_str(0)?.trim_end().to_owned())),
+        "split" => {
+            let source = need_str(0)?;
+            let sep = need_str(1)?;
+            if sep.is_empty() {
+                return Err(RuntimeError::new(span.clone(), "split separator is empty"));
+            }
+            Ok(Value::List(
+                source
+                    .split(sep)
+                    .map(|part| Value::Str(part.to_owned()))
+                    .collect(),
+            ))
+        }
+        "join" => match args.first() {
+            Some(Value::List(items)) => {
+                let sep = need_str(1)?;
+                Ok(Value::Str(
+                    items
+                        .iter()
+                        .map(Value::as_text)
+                        .collect::<Vec<_>>()
+                        .join(sep),
+                ))
+            }
+            _ => Err(RuntimeError::new(span.clone(), "join needs a list")),
+        },
+        "contains" => Ok(Value::Bool(need_str(0)?.contains(need_str(1)?))),
+        "starts_with" => Ok(Value::Bool(need_str(0)?.starts_with(need_str(1)?))),
+        "ends_with" => Ok(Value::Bool(need_str(0)?.ends_with(need_str(1)?))),
+        "replace" => Ok(Value::Str(need_str(0)?.replace(need_str(1)?, need_str(2)?))),
+        "lower" => Ok(Value::Str(need_str(0)?.to_lowercase())),
+        "upper" => Ok(Value::Str(need_str(0)?.to_uppercase())),
+        "substr" => {
+            let source = need_str(0)?;
+            let start = match args.get(1) {
+                Some(Value::Int(value)) => *value,
+                _ => {
+                    return Err(RuntimeError::new(
+                        span.clone(),
+                        "substr start must be an integer",
+                    ));
+                }
+            };
+            let len = match args.get(2) {
+                Some(Value::Int(value)) => *value,
+                _ => {
+                    return Err(RuntimeError::new(
+                        span.clone(),
+                        "substr length must be an integer",
+                    ));
+                }
+            };
+            if len < 0 {
+                return Err(RuntimeError::new(
+                    span.clone(),
+                    "substr length must not be negative",
+                ));
+            }
+            let chars: Vec<char> = source.chars().collect();
+            let count = chars.len() as i64;
+            let mut from = if start < 0 { count + start } else { start };
+            if from < 0 {
+                from = 0;
+            }
+            if from > count {
+                from = count;
+            }
+            let mut to = from + len;
+            if to > count {
+                to = count;
+            }
+            Ok(Value::Str(
+                chars[from as usize..to as usize].iter().collect(),
+            ))
+        }
+        "int" => {
+            let raw = text(0)?;
+            raw.parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| RuntimeError::new(span.clone(), format!("cannot parse integer {raw}")))
+        }
+        "str" => match args.first() {
+            Some(value) => Ok(Value::Str(value.as_text())),
+            None => Err(RuntimeError::new(
+                span.clone(),
+                "str expects more arguments",
+            )),
+        },
+        _ => Err(RuntimeError::new(
+            span.clone(),
+            format!("unknown function {name}"),
+        )),
     }
 }
 

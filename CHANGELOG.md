@@ -1,3 +1,16 @@
+## v. 1.1.0
+
+File reading: `read.text`, `read.lines`, `read.json`, `read.csv`, and `parse.json`. JSON floats become strings unless `floats=error`.
+`@shell` capture with `@endshell into $out` and `status=$code`.
+Built-in list and string functions, `append`, and `for`.
+`try` / `else` / `$error`, plus `win.exists` and `web.exists`.
+Browser tabs, frames, dialogs, upload, download, and `web.eval ... json`.
+Window geometry fields and `win.move`, `win.resize`, `win.maximize`, `win.workspace`.
+Desktop capture and matching: `screen.shot`, `screen.pixel`, `screen.find`.
+AT-SPI selectors: `ui.find`, `ui.exists`, `ui.wait`, `ui.click`, `ui.type`, `ui.read`, `ui.list`.
+`wand doctor` reports `capture`, `capture_detail`, `screen_scale`, and `a11y_bus`.
+`wand emit` writes Python for the new commands, and for `win.find`, `win.wait`, `web.wait_for`, `web.read`, and `assert`.
+
 ## v. 1.0.0
 
 ## v. 0.2.3

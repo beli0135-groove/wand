@@ -132,6 +132,11 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Builtin {
+        span: Span,
+        name: String,
+        args: Vec<Expr>,
+    },
     Param {
         span: Span,
         index: u16,
@@ -155,6 +160,7 @@ impl Expr {
             | Self::Binary { span, .. }
             | Self::Null { span }
             | Self::Call { span, .. }
+            | Self::Builtin { span, .. }
             | Self::Param { span, .. } => span.clone(),
         }
     }
@@ -282,6 +288,16 @@ pub struct WebScreenshot {
 pub struct WebEval {
     pub source: Expr,
     pub into: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebTab {
+    Index(Expr),
+    Title(Expr),
+    Url(Expr),
+    New(Expr),
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +394,27 @@ pub enum StmtKind {
     WebEval(WebEval),
     WebMove(WebMove),
     WebBringToFront,
+    WebTabs {
+        into: String,
+    },
+    WebTab(WebTab),
+    WebFrame {
+        main: bool,
+        selector: Option<Expr>,
+    },
+    WebDialog {
+        accept: bool,
+        prompt: Option<Expr>,
+    },
+    WebUpload {
+        selector: Expr,
+        paths: Vec<Expr>,
+    },
+    WebDownload {
+        dir: Option<Expr>,
+        timeout: DurationMs,
+        into: String,
+    },
     MouseMove(MouseMove),
     MouseDrag(MouseDrag),
     MouseScroll(MouseScroll),
@@ -386,6 +423,63 @@ pub enum StmtKind {
     MouseUp(MouseButton),
     Shell {
         lines: Vec<Vec<Part>>,
+        into: Option<String>,
+        status: Option<String>,
+        end_trailing: Option<String>,
+    },
+    ReadText {
+        path: Expr,
+        into: String,
+    },
+    ReadLines {
+        path: Expr,
+        into: String,
+    },
+    ReadJson {
+        path: Expr,
+        into: String,
+        floats_error: bool,
+    },
+    ReadCsv {
+        path: Expr,
+        into: String,
+        header: bool,
+        delimiter: char,
+    },
+    ParseJson {
+        text: Expr,
+        into: String,
+        floats_error: bool,
+    },
+    Append {
+        list: String,
+        value: Expr,
+    },
+    WinExists {
+        title: Expr,
+        class: Option<Expr>,
+        into: String,
+    },
+    WebExists {
+        selector: Expr,
+        state: ElementState,
+        timeout: DurationMs,
+        into: String,
+    },
+    For {
+        first: String,
+        second: Option<String>,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        end_leading: Vec<String>,
+        end_trailing: Option<String>,
+    },
+    Try {
+        body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        else_leading: Vec<String>,
+        else_trailing: Option<String>,
+        end_leading: Vec<String>,
         end_trailing: Option<String>,
     },
     KbType(KbType),
@@ -469,8 +563,103 @@ pub enum StmtKind {
     WinMinimize {
         target: Expr,
     },
+    WinMove {
+        target: Expr,
+        x: Expr,
+        y: Expr,
+    },
+    WinResize {
+        target: Expr,
+        w: Expr,
+        h: Expr,
+    },
+    WinMaximize {
+        target: Expr,
+        on: bool,
+    },
+    WinWorkspace {
+        target: Expr,
+        workspace: Expr,
+    },
+    ScreenShot {
+        path: Expr,
+        region: Option<(Expr, Expr, Expr, Expr)>,
+    },
+    ScreenPixel {
+        x: Expr,
+        y: Expr,
+        into: String,
+    },
+    ScreenFind {
+        path: Expr,
+        region: Option<(Expr, Expr, Expr, Expr)>,
+        threshold: i32,
+        timeout: DurationMs,
+        exact: bool,
+        into: String,
+    },
+    UiFind {
+        name: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+        into: String,
+    },
+    UiExists {
+        name: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+        into: String,
+    },
+    UiWait {
+        name: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+        timeout: DurationMs,
+        into: String,
+    },
+    UiClick {
+        target: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+        via: UiVia,
+    },
+    UiType {
+        name: Expr,
+        text: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+    },
+    UiRead {
+        name: Expr,
+        role: Option<Expr>,
+        app: Option<Expr>,
+        index: Option<Expr>,
+        exact: bool,
+        into: String,
+    },
+    UiList {
+        app: Option<Expr>,
+        into: String,
+    },
     WinGuard(WinGuard),
     WinGuardOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiVia {
+    Auto,
+    Action,
+    Mouse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

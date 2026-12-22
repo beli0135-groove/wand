@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use wand_a11y::{LiveA11y, MockA11y};
 use wand_browser::{Browser, CdpBrowser, MockBrowser, find_chromium};
 use wand_desktop::{
     BackendKind, DesktopInput, MockDesktop, SessionKind, SessionSnapshot, UinputDesktop,
@@ -15,6 +16,7 @@ use wand_desktop::{
 };
 use wand_ir::lower;
 use wand_runtime::{Env, execute};
+use wand_screen::{CaptureKind, LiveScreen, MockScreen};
 use wand_syntax::{expand_imports, expand_includes, format_source, parse};
 use wand_window::{
     EwmhWindow, GnomeWindow, HyprlandWindow, KwinWindow, MockWindow, SwayWindow, WindowBackendKind,
@@ -43,6 +45,9 @@ pub enum Command {
         /// Input backend. `auto` follows the session.
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
+        /// Screen capture backend. `auto` follows the session.
+        #[arg(long, value_enum, default_value_t = CaptureArg::Auto)]
+        capture: CaptureArg,
         /// Print the actions and do not touch the desktop or the browser.
         #[arg(long)]
         dry_run: bool,
@@ -82,6 +87,14 @@ pub enum BackendArg {
     Wlroots,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CaptureArg {
+    Auto,
+    Portal,
+    X11,
+    Grim,
+}
+
 pub fn dispatch(cli: Cli) -> Result<i32, String> {
     match cli.command {
         Command::Check { file } => {
@@ -104,13 +117,14 @@ pub fn dispatch(cli: Cli) -> Result<i32, String> {
         Command::Run {
             file,
             backend,
+            capture,
             dry_run,
             args,
         } => {
             if args.len() > 255 {
                 return Err("too many parameters".to_owned());
             }
-            run_file(&file, backend, dry_run, &args)
+            run_file(&file, backend, capture, dry_run, &args)
         }
         Command::Emit { file, output } => emit_file(&file, output.as_deref()),
         Command::Fmt { file, check } => format_file(&file, check),
@@ -120,6 +134,7 @@ pub fn dispatch(cli: Cli) -> Result<i32, String> {
 fn run_file(
     file: &Path,
     backend: BackendArg,
+    capture: CaptureArg,
     dry_run: bool,
     args: &[String],
 ) -> Result<i32, String> {
@@ -144,6 +159,7 @@ fn run_file(
     };
 
     let env = std::env::vars().collect::<Env>();
+    let script_path = file.display().to_string();
     let outcome = if dry_run || choice.is_none() {
         let mut desktop = MockDesktop::default();
         run_with_desktop(
@@ -154,6 +170,8 @@ fn run_file(
             &snapshot,
             args,
             &mut desktop,
+            capture,
+            &script_path,
         )
     } else {
         match choice.map(|choice| choice.kind) {
@@ -167,6 +185,8 @@ fn run_file(
                     &snapshot,
                     args,
                     &mut desktop,
+                    capture,
+                    &script_path,
                 )
             }
             Some(BackendKind::XTest) => {
@@ -179,6 +199,8 @@ fn run_file(
                     &snapshot,
                     args,
                     &mut desktop,
+                    capture,
+                    &script_path,
                 )
             }
             Some(BackendKind::Portal) => {
@@ -197,6 +219,8 @@ fn run_file(
                     &snapshot,
                     args,
                     &mut desktop,
+                    capture,
+                    &script_path,
                 )
             }
             Some(BackendKind::Wlroots) => {
@@ -213,6 +237,8 @@ fn run_file(
                     &snapshot,
                     args,
                     &mut desktop,
+                    capture,
+                    &script_path,
                 )
             }
             None => return Err("internal: desktop backend was not chosen".to_owned()),
@@ -230,6 +256,7 @@ fn run_file(
     Ok(outcome.code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_desktop(
     source: &str,
     program: &wand_ir::Program,
@@ -238,6 +265,8 @@ fn run_with_desktop(
     snapshot: &SessionSnapshot,
     args: &[String],
     desktop: &mut impl DesktopInput,
+    capture: CaptureArg,
+    file: &str,
 ) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
     if program.needs_browser() && !dry_run {
         let mut browser = CdpBrowser::default();
@@ -250,6 +279,8 @@ fn run_with_desktop(
             args,
             desktop,
             &mut browser,
+            capture,
+            file,
         )
     } else {
         let mut browser = MockBrowser::default();
@@ -262,6 +293,8 @@ fn run_with_desktop(
             args,
             desktop,
             &mut browser,
+            capture,
+            file,
         )
     }
 }
@@ -276,6 +309,113 @@ fn run_with_browser(
     args: &[String],
     desktop: &mut impl DesktopInput,
     browser: &mut impl Browser,
+    capture: CaptureArg,
+    file: &str,
+) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
+    if program.needs_screen() && !dry_run {
+        let mut screen = LiveScreen::open(capture_kind(capture))
+            .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.message))?;
+        run_with_screen(
+            source,
+            program,
+            env,
+            dry_run,
+            snapshot,
+            args,
+            desktop,
+            browser,
+            &mut screen,
+            file,
+        )
+    } else {
+        let mut screen = MockScreen::default();
+        run_with_screen(
+            source,
+            program,
+            env,
+            dry_run,
+            snapshot,
+            args,
+            desktop,
+            browser,
+            &mut screen,
+            file,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_a11y(
+    source: &str,
+    program: &wand_ir::Program,
+    env: &Env,
+    dry_run: bool,
+    snapshot: &SessionSnapshot,
+    args: &[String],
+    desktop: &mut impl DesktopInput,
+    browser: &mut impl Browser,
+    screen: &mut impl wand_screen::ScreenCapture,
+    file: &str,
+) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
+    if program.needs_a11y() && !dry_run {
+        let mut a11y = block_on(async {
+            LiveA11y::connect()
+                .await
+                .map_err(|err| wand_runtime::RuntimeError::new(0..0, err.message))
+        })?;
+        run_with_windows(
+            source, program, env, dry_run, snapshot, args, desktop, browser, screen, &mut a11y,
+            file,
+        )
+    } else {
+        let mut a11y = MockA11y::default();
+        run_with_windows(
+            source, program, env, dry_run, snapshot, args, desktop, browser, screen, &mut a11y,
+            file,
+        )
+    }
+}
+
+fn capture_kind(capture: CaptureArg) -> CaptureKind {
+    match capture {
+        CaptureArg::Auto => CaptureKind::Auto,
+        CaptureArg::Portal => CaptureKind::Portal,
+        CaptureArg::X11 => CaptureKind::X11,
+        CaptureArg::Grim => CaptureKind::Grim,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_screen(
+    source: &str,
+    program: &wand_ir::Program,
+    env: &Env,
+    dry_run: bool,
+    snapshot: &SessionSnapshot,
+    args: &[String],
+    desktop: &mut impl DesktopInput,
+    browser: &mut impl Browser,
+    screen: &mut impl wand_screen::ScreenCapture,
+    file: &str,
+) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
+    run_with_a11y(
+        source, program, env, dry_run, snapshot, args, desktop, browser, screen, file,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_windows(
+    source: &str,
+    program: &wand_ir::Program,
+    env: &Env,
+    dry_run: bool,
+    snapshot: &SessionSnapshot,
+    args: &[String],
+    desktop: &mut impl DesktopInput,
+    browser: &mut impl Browser,
+    screen: &mut impl wand_screen::ScreenCapture,
+    a11y: &mut impl wand_a11y::A11yControl,
+    file: &str,
 ) -> Result<wand_runtime::Outcome, wand_runtime::RuntimeError> {
     if program.needs_windows() && !dry_run {
         let kind = select_window_backend(&window_session(snapshot))
@@ -295,8 +435,11 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    screen,
+                    a11y,
                     args,
                     &mut std::io::stdin().lock(),
+                    file,
                 ))
             }
             WindowBackendKind::Ewmh => {
@@ -310,8 +453,11 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    screen,
+                    a11y,
                     args,
                     &mut std::io::stdin().lock(),
+                    file,
                 ))
             }
             WindowBackendKind::Gnome => {
@@ -324,8 +470,11 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    screen,
+                    a11y,
                     args,
                     &mut std::io::stdin().lock(),
+                    file,
                 ))
             }
             WindowBackendKind::Sway => {
@@ -338,8 +487,11 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    screen,
+                    a11y,
                     args,
                     &mut std::io::stdin().lock(),
+                    file,
                 ))
             }
             WindowBackendKind::Hyprland => {
@@ -352,8 +504,11 @@ fn run_with_browser(
                     desktop,
                     browser,
                     &mut windows,
+                    screen,
+                    a11y,
                     args,
                     &mut std::io::stdin().lock(),
+                    file,
                 ))
             }
         }
@@ -367,8 +522,11 @@ fn run_with_browser(
             desktop,
             browser,
             &mut windows,
+            screen,
+            a11y,
             args,
             &mut std::io::stdin().lock(),
+            file,
         ))
     }
 }
@@ -407,7 +565,7 @@ fn emit_file(file: &Path, output: Option<&Path>) -> Result<i32, String> {
         None => file.with_extension("py"),
     };
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_owned());
-    emit::write_python(&source, &desktop, &output)?;
+    emit::write_python_file(&source, &desktop, &output, &file.display().to_string())?;
     Ok(0)
 }
 
@@ -476,6 +634,10 @@ mod tests {
         assert!(result.is_err());
         let portal = Cli::try_parse_from(["wand", "run", "a.wand", "--backend", "portal"]);
         assert!(portal.is_ok());
+        let capture = Cli::try_parse_from(["wand", "run", "a.wand", "--capture", "grim"]);
+        assert!(capture.is_ok());
+        let bad = Cli::try_parse_from(["wand", "run", "a.wand", "--capture", "nope"]);
+        assert!(bad.is_err());
     }
 
     #[test]

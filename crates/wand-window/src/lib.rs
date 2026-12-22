@@ -15,12 +15,43 @@ pub use ipc::{Fixture, GnomeWindow, HyprlandWindow, ProcessRunner, SwayWindow};
 pub use kwin::KwinWindow;
 pub use mock::{MockWindow, WindowCall};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WindowInfo {
     pub title: String,
     pub class: String,
     pub pid: i32,
     pub handle: String,
+    pub geometry: Option<Rect>,
+    pub focused: Option<bool>,
+    pub minimized: Option<bool>,
+    pub maximized: Option<bool>,
+    pub workspace: Option<String>,
+    pub tiled: Option<bool>,
+}
+
+impl WindowInfo {
+    pub fn new(
+        title: impl Into<String>,
+        class: impl Into<String>,
+        pid: i32,
+        handle: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            class: class.into(),
+            pid,
+            handle: handle.into(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +135,60 @@ pub trait WindowControl {
     fn close(&mut self, target: &WindowTarget) -> impl Future<Output = Result<(), WindowError>>;
 
     fn minimize(&mut self, target: &WindowTarget) -> impl Future<Output = Result<(), WindowError>>;
+
+    fn move_to(
+        &mut self,
+        target: &WindowTarget,
+        x: i32,
+        y: i32,
+    ) -> impl Future<Output = Result<(), WindowError>> {
+        let _ = (target, x, y);
+        async {
+            Err(WindowError::new(
+                "win.move is not supported on this backend",
+            ))
+        }
+    }
+
+    fn resize(
+        &mut self,
+        target: &WindowTarget,
+        w: i32,
+        h: i32,
+    ) -> impl Future<Output = Result<(), WindowError>> {
+        let _ = (target, w, h);
+        async {
+            Err(WindowError::new(
+                "win.resize is not supported on this backend",
+            ))
+        }
+    }
+
+    fn maximize(
+        &mut self,
+        target: &WindowTarget,
+        on: bool,
+    ) -> impl Future<Output = Result<(), WindowError>> {
+        let _ = (target, on);
+        async {
+            Err(WindowError::new(
+                "win.maximize is not supported on this backend",
+            ))
+        }
+    }
+
+    fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> impl Future<Output = Result<(), WindowError>> {
+        let _ = (target, workspace);
+        async {
+            Err(WindowError::new(
+                "win.workspace is not supported on this backend",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

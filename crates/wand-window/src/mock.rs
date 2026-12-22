@@ -11,6 +11,10 @@ pub enum WindowCall {
     List,
     Close,
     Minimize,
+    Move { x: i32, y: i32 },
+    Resize { w: i32, h: i32 },
+    Maximize { on: bool },
+    Workspace { workspace: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +22,7 @@ pub struct MockWindow {
     pub calls: Vec<WindowCall>,
     pub windows: Vec<WindowInfo>,
     pub active: Option<String>,
+    pub placement_error: Option<String>,
 }
 
 impl MockWindow {
@@ -114,6 +119,36 @@ impl WindowControl for MockWindow {
         let _ = self.resolve(target)?;
         Ok(())
     }
+
+    async fn move_to(&mut self, target: &WindowTarget, x: i32, y: i32) -> Result<(), WindowError> {
+        self.calls.push(WindowCall::Move { x, y });
+        let _ = self.resolve(target)?;
+        self.refuse_placement()
+    }
+
+    async fn resize(&mut self, target: &WindowTarget, w: i32, h: i32) -> Result<(), WindowError> {
+        self.calls.push(WindowCall::Resize { w, h });
+        let _ = self.resolve(target)?;
+        self.refuse_placement()
+    }
+
+    async fn maximize(&mut self, target: &WindowTarget, on: bool) -> Result<(), WindowError> {
+        self.calls.push(WindowCall::Maximize { on });
+        let _ = self.resolve(target)?;
+        self.refuse_placement()
+    }
+
+    async fn set_workspace(
+        &mut self,
+        target: &WindowTarget,
+        workspace: &str,
+    ) -> Result<(), WindowError> {
+        self.calls.push(WindowCall::Workspace {
+            workspace: workspace.to_owned(),
+        });
+        let _ = self.resolve(target)?;
+        self.refuse_placement()
+    }
 }
 
 impl MockWindow {
@@ -126,5 +161,13 @@ impl MockWindow {
         };
         info.map(|window| window.handle.clone())
             .ok_or_else(|| WindowError::new("no window to control"))
+    }
+
+    fn refuse_placement(&self) -> Result<(), WindowError> {
+        if let Some(message) = &self.placement_error {
+            Err(WindowError::new(message.clone()))
+        } else {
+            Ok(())
+        }
     }
 }

@@ -1,0 +1,4 @@
+screen.shot "shot.png" region=1,2,3,4
+screen.pixel 5 6 into $color
+screen.find "btn.png" into $hit
+print $color
