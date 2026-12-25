@@ -646,9 +646,12 @@ mod tests {
         let source = fs::read_to_string(root.join("packaging/aur/PKGBUILD")).unwrap();
         let release = fs::read_to_string(root.join("packaging/arch/PKGBUILD")).unwrap();
         assert!(source.contains("pkgname=wand"));
-        assert!(source.contains("depends=('libxkbcommon')"));
-        assert!(source.contains("optdepends=('chromium: web commands')"));
-        assert!(source.contains("cargo build --release --locked"));
+        assert!(source.contains("depends=('glibc' 'gcc-libs' 'libxkbcommon')"));
+        assert!(source.contains("'chromium: web.* browser automation commands'"));
+        assert!(source.contains("options=('!lto' '!debug')"));
+        assert!(source.contains("cargo fetch --locked"));
+        assert!(source.contains("cargo build --frozen --release -p wand-cli"));
+        assert!(source.contains("cargo test --frozen --workspace"));
         assert!(release.contains("install -Dm755 wand"));
         assert!(!release.contains("cargo build"));
         assert_ne!(source, release);

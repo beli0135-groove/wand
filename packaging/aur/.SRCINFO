@@ -1,0 +1,26 @@
+pkgbase = wand
+	pkgdesc = Scripting language for Linux desktop and browser automation
+	pkgver = 1.2.0
+	pkgrel = 1
+	url = https://github.com/beli0135-groove/wand
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = pkgconf
+	depends = glibc
+	depends = gcc-libs
+	depends = libxkbcommon
+	optdepends = chromium: web.* browser automation commands
+	optdepends = wl-clipboard: clip.* and non-ASCII kb.type on Wayland
+	optdepends = xclip: clip.* and non-ASCII kb.type on X11
+	optdepends = xsel: X11 clipboard fallback when xclip is absent
+	optdepends = xdg-desktop-portal: screen.* capture on Wayland
+	optdepends = xdg-desktop-portal-kde: screen.* capture on KDE Plasma Wayland
+	optdepends = at-spi2-core: ui.* native accessibility control access
+	optdepends = grim: screen.* with --capture grim on wlroots compositors
+	options = !lto
+	options = !debug
+	source = wand-1.2.0.tar.gz::https://github.com/beli0135-groove/wand/archive/refs/tags/v1.2.0.tar.gz
+	sha256sums = faf56948ea297a65cc7bb167e786e5a53fd825078130d5a5dd659e0cfddf49ac
+
+pkgname = wand
