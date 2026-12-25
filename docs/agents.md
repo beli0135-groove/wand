@@ -2,7 +2,7 @@
 
 Audience: coding agents. Humans should use `docs/manual.md`. This file is the dense contract for writing `.wand` scripts and for changing the Wand compiler/runtime.
 
-Version in this tree: `1.2.0`. License: GPL-3.0-or-later. Edition 2024. Workspace `rust-version` 1.99.
+Version in this tree: `1.2.1`. License: GPL-3.0-or-later. Edition 2024. Workspace `rust-version` 1.99.
 
 ## What Wand is
 

@@ -12,7 +12,7 @@
 %global release_rpm_sha256 293d83991e126bd12d0d716c30a4765bb2ffe80b345318a2c5a4365288f04d76
 
 Name:           wand
-Version:        1.2.0
+Version:        1.2.1
 Release:        1%{?dist}
 Summary:        Scripting language for Linux desktop and browser automation
 
@@ -60,6 +60,9 @@ rpm2cpio %{SOURCE0} | cpio -idmu --quiet
 %{_bindir}/wand
 
 %changelog
+* Fri Dec 25 2026 Emil Beli <beli0135@gmail.com> - 1.2.1-1
+- Wand 1.2.1, repackaged from the released Fedora RPM for EPEL 10
+
 * Tue Dec 22 2026 Emil Beli <beli0135@gmail.com> - 1.2.0-1
 - Wand 1.2.0, repackaged from the released Fedora RPM for EPEL 10
 

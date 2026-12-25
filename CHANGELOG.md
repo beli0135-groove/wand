@@ -1,5 +1,12 @@
 # What's new
 
+## v1.2.1
+
+Bug fixes.
+
+- `win.list` and the other `win.*` commands work on KWin 6 when fractional scaling makes window coordinates fractional, such as `y = 193.73`. The coordinates are rounded to whole pixels.
+- `wand emit` keeps interpolated values in strings such as `"hi {{$name}}"` and `$env.NAME`, and prints them the same way `wand run` does.
+
 ## v1.2
 
 Wand can now talk to HTTP APIs, use the desktop clipboard on purpose, and match text with regular expressions.

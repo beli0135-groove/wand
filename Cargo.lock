@@ -2071,7 +2071,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wand-a11y"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "atspi",
  "thiserror",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "wand-browser"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chromiumoxide",
  "chromiumoxide_cdp",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "wand-cli"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "wand-desktop"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "evdev",
  "serde",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "wand-ir"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "regex",
  "thiserror",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "wand-runtime"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "regex",
  "serde_json",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "wand-screen"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "futures",
  "png",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "wand-syntax"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chumsky",
  "thiserror",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "wand-window"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
