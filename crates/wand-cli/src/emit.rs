@@ -1397,6 +1397,13 @@ fn scan_expr(expr: &Expr, used: &mut BTreeSet<&'static str>) {
             scan_expr(right, used);
         }
         Expr::String { parts, .. } => {
+            if env_name(expr).is_none()
+                && parts
+                    .iter()
+                    .any(|part| matches!(part, Part::Var { .. } | Part::Group(_)))
+            {
+                used.insert("wand_text");
+            }
             for part in parts {
                 match part {
                     Part::Group(inner) => scan_expr(inner, used),
@@ -1503,6 +1510,7 @@ fn py_expr(expr: &Expr, secret: bool) -> String {
             }
         }
         Expr::Var { name, .. } => name.clone(),
+        Expr::Env { name, .. } => format!("os.environ[{}]", py_quote(name)),
         Expr::Param { index, .. } => format!("param[{index}]"),
         Expr::Index { base, index, .. } => {
             format!("{}[{}]", py_atom(base), py_expr(index, false))
@@ -1512,10 +1520,9 @@ fn py_expr(expr: &Expr, secret: bool) -> String {
             if let Some(name) = env_name(expr) {
                 format!("os.environ[{}]", py_quote(name))
             } else {
-                py_quote(&plain(parts))
+                py_string(parts)
             }
         }
-        _ => "None".to_owned(),
     }
 }
 
@@ -1534,6 +1541,36 @@ fn env_name(expr: &Expr) -> Option<&str> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Emits a Wand string, keeping interpolated variables, environment lookups,
+/// and `{{ ... }}` groups. Interpolated values go through `wand_text` so they
+/// print the way `wand run` prints them (`true`, `null`, `[a, b]`).
+fn py_string(parts: &[Part]) -> String {
+    let interpolated = parts.iter().any(|part| !matches!(part, Part::Lit(_)));
+    if !interpolated {
+        return py_quote(&plain(parts));
+    }
+    let mut pieces = Vec::new();
+    for part in parts {
+        match part {
+            Part::Lit(lit) => {
+                if !lit.is_empty() {
+                    pieces.push(py_quote(lit));
+                }
+            }
+            Part::Var { name, .. } => pieces.push(format!("wand_text({name})")),
+            Part::Env { name, .. } => {
+                pieces.push(format!("os.environ[{}]", py_quote(name)));
+            }
+            Part::Group(expr) => pieces.push(format!("wand_text({})", py_expr(expr, false))),
+        }
+    }
+    if pieces.is_empty() {
+        py_quote("")
+    } else {
+        pieces.join(" + ")
     }
 }
 
@@ -1868,5 +1905,42 @@ mod tests {
             assert!(status.success());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interpolated_strings_keep_their_values() {
+        let python = emit_python(
+            r#"$name = "Ada"
+$n = 3
+print "hi {{$name}}"
+print "n={{$n + 1}} home={{$env.HOME}}"
+print $env.USER
+print "plain"
+"#,
+            "KDE",
+        )
+        .unwrap();
+        assert!(
+            python.contains("print('hi ' + wand_text(name))"),
+            "{python}"
+        );
+        assert!(
+            python.contains(
+                "print('n=' + wand_text((n + 1)) + ' home=' + wand_text(os.environ['HOME']))"
+            ),
+            "{python}"
+        );
+        assert!(python.contains("print(os.environ['USER'])"), "{python}");
+        assert!(python.contains("print('plain')"), "{python}");
+        assert!(python.contains("def wand_text(value):"), "{python}");
+        assert!(python.contains("import os"), "{python}");
+
+        let plain = emit_python(
+            r#"print "cost is $5"
+"#,
+            "KDE",
+        )
+        .unwrap();
+        assert!(!plain.contains("def wand_text"), "{plain}");
     }
 }

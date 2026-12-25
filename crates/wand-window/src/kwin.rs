@@ -20,13 +20,15 @@ struct ListedWindow {
     title: String,
     class: String,
     pid: i32,
-    #[serde(default)]
+    // KWin 6 reports logical coordinates, which are fractional under
+    // fractional scaling (e.g. y = 193.73), so accept ints and floats.
+    #[serde(default, deserialize_with = "rounded_coord")]
     x: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rounded_coord")]
     y: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rounded_coord")]
     w: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rounded_coord")]
     h: Option<i32>,
     #[serde(default)]
     minimized: Option<bool>,
@@ -34,6 +36,37 @@ struct ListedWindow {
     maximized: Option<bool>,
     #[serde(default)]
     workspace: Option<String>,
+}
+
+/// Deserializes an optional KWin coordinate that may be an integer or a float,
+/// rounding floats to the nearest pixel.
+fn rounded_coord<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(number) = Option::<serde_json::Number>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if let Some(value) = number.as_i64() {
+        return i32::try_from(value)
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("coordinate {value} is out of range")));
+    }
+    let value = number
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom(format!("coordinate {number} is not a number")))?;
+    if !value.is_finite() {
+        return Err(serde::de::Error::custom(format!(
+            "coordinate {value} is not finite"
+        )));
+    }
+    let rounded = value.round();
+    if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+        return Err(serde::de::Error::custom(format!(
+            "coordinate {value} is out of range"
+        )));
+    }
+    Ok(Some(rounded as i32))
 }
 
 struct Bridge {
@@ -468,5 +501,38 @@ mod tests {
                 let _ = window.geometry;
             }
         });
+    }
+
+    #[test]
+    fn reads_fractional_kwin_coordinates() {
+        let payload = r#"{"windows":[
+            {"handle":"a","title":"Home / X - Brave","class":"brave-browser","pid":6491,
+             "x":1920,"y":193.7324920354917,"w":1080.4,"h":1023.5},
+            {"handle":"b","title":"left","class":"x","pid":1,
+             "x":-12.6,"y":-0.5,"w":800,"h":600},
+            {"handle":"c","title":"none","class":"x","pid":2,
+             "x":null,"y":null,"w":null,"h":null},
+            {"handle":"d","title":"missing","class":"x","pid":3}
+        ],"active":"a"}"#;
+        let listed: super::Listed = serde_json::from_str(payload).unwrap();
+        let a = &listed.windows[0];
+        assert_eq!(
+            (a.x, a.y, a.w, a.h),
+            (Some(1920), Some(194), Some(1080), Some(1024))
+        );
+        let b = &listed.windows[1];
+        assert_eq!(
+            (b.x, b.y, b.w, b.h),
+            (Some(-13), Some(-1), Some(800), Some(600))
+        );
+        assert_eq!(listed.windows[2].x, None);
+        assert_eq!(listed.windows[3].y, None);
+        assert_eq!(listed.active, "a");
+    }
+
+    #[test]
+    fn rejects_non_numeric_kwin_coordinates() {
+        let payload = r#"{"windows":[{"handle":"a","title":"t","class":"c","pid":1,"x":"left"}],"active":""}"#;
+        assert!(serde_json::from_str::<super::Listed>(payload).is_err());
     }
 }

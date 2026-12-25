@@ -154,12 +154,34 @@ fn emitted_language_scripts_match_wand_run() {
     )
     .unwrap();
     fs::write(
+        dir.join("interp.wand"),
+        r#"$name = "Ada"
+$n = 3
+$ok = true
+$nothing = null
+$items = ["a", "b"]
+$m = {k: "v"}
+print "hi {{$name}}"
+print "n={{$n}} ok={{$ok}} nothing={{$nothing}}"
+print "items={{$items}} m={{$m}}"
+print "sum={{$n + 1}} it's {{$name}}"
+print "home={{$env.HOME}}"
+print "{{$env.HOME}}"
+print $env.HOME
+$msg = "hello {{$name}}, {{$n}}"
+print $msg
+print "plain"
+print "cost is $5"
+"#,
+    )
+    .unwrap();
+    fs::write(
         dir.join("fnerr.wand"),
         "fn boom()\n  assert false \"nope\"\nend\ntry\n  boom()\nelse\n  print $error.line\nend\n",
     )
     .unwrap();
-    for name in ["plain", "lang", "numbers", "notes", "fnerr"] {
-        let script = if matches!(name, "numbers" | "notes" | "fnerr") {
+    for name in ["plain", "lang", "numbers", "notes", "fnerr", "interp"] {
+        let script = if matches!(name, "numbers" | "notes" | "fnerr" | "interp") {
             dir.join(format!("{name}.wand"))
         } else {
             let source = emit_dir().join(format!("{name}.wand"));
