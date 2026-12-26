@@ -21,6 +21,6 @@ pkgbase = wand
 	options = !lto
 	options = !debug
 	source = wand-1.2.1.tar.gz::https://github.com/beli0135-groove/wand/archive/refs/tags/v1.2.1.tar.gz
-	sha256sums = SKIP
+	sha256sums = b0c7a1ba41b4db0bc8deab1e1fce73392a56d1b88457f9b1b9cf19c662244def
 
 pkgname = wand

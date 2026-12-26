@@ -24,9 +24,7 @@ optdepends=(
 # when Arch's default debuginfo=2 combines with Cargo.toml thin LTO + codegen-units=1.
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# sha256sums is SKIP until tag v1.2.1 is pushed; replace with the SHA-256 of
-# https://github.com/beli0135-groove/wand/archive/refs/tags/v1.2.1.tar.gz afterwards.
-sha256sums=('SKIP')
+sha256sums=('b0c7a1ba41b4db0bc8deab1e1fce73392a56d1b88457f9b1b9cf19c662244def')
 
 prepare() {
   cd "$pkgname-$pkgver"

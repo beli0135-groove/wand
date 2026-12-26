@@ -9,7 +9,7 @@
 # its sha256 against the value below.
 
 %global debug_package %{nil}
-%global release_rpm_sha256 293d83991e126bd12d0d716c30a4765bb2ffe80b345318a2c5a4365288f04d76
+%global release_rpm_sha256 b0323026c9994dca98fe6845aaac247decf7c093685be89053c5e75e8bfd5223
 
 Name:           wand
 Version:        1.2.1
